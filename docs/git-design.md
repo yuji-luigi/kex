@@ -54,9 +54,12 @@ Every read command is `read_only` in the manifest and doesn't save kex's registr
   without hunks, `--file` one file's hunks (both paths of a rename): list first, then load a
   file when it is opened. Untracked files are in `git status`, not here.
 - **pr diff**: the file list is the patch's (gh's `files` stops at 100), with gh's counts
-  for a file the byte limit cut through; files gh names past the limit come with
-  `status: null`, and `changed_files` (gh's `changedFiles`) says how many there are. With
-  `--file`, kex reads up to the 16 MiB hard limit, so one file past `--max-bytes` still loads.
+  for a file the byte limit cut through (null counts when gh doesn't list it either); files
+  gh names past the limit come with `status: null`, and `changed_files` (gh's
+  `changedFiles`) says how many there are. With `--file`, kex reads up to the 16 MiB hard
+  limit, so one file past `--max-bytes` still loads; a file past even that, when the list
+  is incomplete, is one entry with `truncated: true` and nothing else known (not
+  `git.unknown_file`).
 - **log**: a page of `--max` commits (default 300, at most 2000), `--skip` for the next one
   (`next_skip`, and the view's `next` action). `--all` = every branch and remote-tracking
   ref (Git Graph's default), else HEAD only. kex sends commits with parents and refs; the GUI

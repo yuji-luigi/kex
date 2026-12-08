@@ -3547,3 +3547,136 @@ fn pr_diff_lists_every_file_of_the_patch() {
         (Some(true), Some(120))
     );
 }
+
+/// A PR whose patch has `n` files (`f000.txt`, …, each `lines` added lines) while gh's
+/// `files` lists only the first 100; returns the fake gh's PATH and the patch.
+#[cfg(unix)]
+fn big_pr(env: &Env, n: usize, lines: usize) -> (PathBuf, String, String) {
+    let api = repo_with_remote(env, "shop/api");
+    git(
+        &api,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/api.git",
+        ],
+    );
+    env.kex_ok(&api, &["init", "--yes", "--repo", "api"]);
+    let fake = env.root().join("fakegh");
+    let bin = fake_gh(&fake);
+    let mut patch = String::new();
+    let mut listed = Vec::new();
+    for i in 0..n {
+        patch.push_str(&format!(
+            "diff --git a/f{i:03}.txt b/f{i:03}.txt\nnew file mode 100644\n--- /dev/null\n+++ b/f{i:03}.txt\n@@ -0,0 +1,{lines} @@\n"
+        ));
+        for l in 0..lines {
+            patch.push_str(&format!("+file {i} line {l}\n"));
+        }
+        if i < 100 {
+            listed.push(serde_json::json!({ "path": format!("f{i:03}.txt"), "additions": lines, "deletions": 0 }));
+        }
+    }
+    fs::write(fake.join("diff.patch"), &patch).unwrap();
+    fs::write(
+        fake.join("files.json"),
+        serde_json::json!({ "files": listed, "changedFiles": n }).to_string(),
+    )
+    .unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    (api, path, patch)
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_diff_cut_file_gh_doesnt_list_has_no_counts() {
+    let env = Env::new();
+    let (api, path, patch) = big_pr(&env, 120, 10);
+    // Cut in the middle of f110.txt: past gh's first 100.
+    let cut = patch.find("diff --git a/f110.txt").unwrap() + 150;
+    let arg = format!("--max-bytes={cut}");
+    let out = env
+        .cmd(
+            &api,
+            &[
+                "pr", "diff", "--repo", "api", "--number", "7", &arg, "--json",
+            ],
+        )
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let ev = events(&stdout(&out));
+    assert_eq!(out.status.code(), Some(0), "{ev:?}");
+    let files = all_of(&ev, "diff", "files");
+    let f = files.iter().find(|f| f["path"] == "f110.txt").unwrap();
+    assert_eq!(f["truncated"], true);
+    assert!(f["additions"].is_null() && f["deletions"].is_null(), "{f}");
+    let whole = files.iter().find(|f| f["path"] == "f109.txt").unwrap();
+    assert_eq!(whole["additions"], 10);
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_diff_file_past_every_limit_is_a_cut_entry() {
+    let env = Env::new();
+    // 120 files of ~150 KiB each: f119.txt starts past the 16 MiB kex reads at most.
+    let (api, path, patch) = big_pr(&env, 120, 8000);
+    assert!(patch.find("diff --git a/f119.txt").unwrap() > 16 * 1024 * 1024);
+    let run = |file: &str| {
+        let arg = format!("--file={file}");
+        let out = env
+            .cmd(
+                &api,
+                &[
+                    "pr", "diff", "--repo", "api", "--number", "7", &arg, "--json",
+                ],
+            )
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (events(&stdout(&out)), out.status.code())
+    };
+    let (ev, code) = run("f119.txt");
+    assert_eq!(
+        code,
+        Some(0),
+        "{:?}",
+        ev.iter()
+            .filter(|e| e["type"] == "error")
+            .collect::<Vec<_>>()
+    );
+    let files = all_of(&ev, "diff", "files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0]["path"].as_str(), files[0]["truncated"].as_bool()),
+        (Some("f119.txt"), Some(true))
+    );
+    assert!(files[0]["status"].is_null() && files[0]["additions"].is_null());
+    assert!(!ev.iter().any(|e| e["type"] == "diff_file"));
+    // A file in a complete list that isn't in the PR is still unknown.
+    let env2 = Env::new();
+    let (api2, path2, _) = big_pr(&env2, 3, 1);
+    let out = env2
+        .cmd(
+            &api2,
+            &[
+                "pr",
+                "diff",
+                "--repo",
+                "api",
+                "--number",
+                "7",
+                "--file=nope.txt",
+                "--json",
+            ],
+        )
+        .env("PATH", &path2)
+        .output()
+        .unwrap();
+    let ev = events(&stdout(&out));
+    assert_eq!(
+        (out.status.code(), fatal(&ev)["msg"].as_str()),
+        (Some(2), Some("git.unknown_file"))
+    );
+}
