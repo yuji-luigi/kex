@@ -245,17 +245,54 @@ fn detail_event(row: &Row) -> Value {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
+    json!({
+        "repo": row.repo.name, "number": row.pr.number,
+        "key": format!("pr:{}", row_key(row)),
+        "view": card(&row.repo.name, row.pr.number, &row.pr.title, &row.pr.author.login,
+                     &row.pr.head_ref_name, &row.pr.base_ref_name, badges(row), &d),
+    })
+}
+
+/// A check's state from `statusCheckRollup` (a check run or a commit status), lowercase.
+pub fn rollup_state(c: &Value) -> String {
+    c["conclusion"]
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .or(c["state"].as_str())
+        .or(c["status"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// The tone of a check state.
+pub fn state_tone(state: &str) -> &'static str {
+    match state {
+        "success" | "pass" => "ok",
+        "failure" | "error" | "cancelled" | "timed_out" | "action_required" | "fail" | "cancel" => {
+            "danger"
+        }
+        "neutral" | "skipped" | "stale" | "skipping" => "muted",
+        _ => "warn",
+    }
+}
+
+/// One PR as a card: author, branches, link, state, description, files, checks. `d` is
+/// `gh pr view --json` output (`Null`: only what the list knew).
+#[allow(clippy::too_many_arguments)]
+pub fn card(
+    repo: &str,
+    number: u64,
+    title: &str,
+    author: &str,
+    head: &str,
+    base: &str,
+    badges: Vec<Value>,
+    d: &Value,
+) -> Value {
     let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
     let mut fields = vec![
-        view::field("author", json!(row.pr.author.login), "text"),
-        view::field(
-            "branches",
-            json!(format!(
-                "{} → {}",
-                row.pr.head_ref_name, row.pr.base_ref_name
-            )),
-            "code",
-        ),
+        view::field("author", json!(author), "text"),
+        view::field("branches", json!(format!("{head} → {base}")), "code"),
     ];
     if !s("url").is_empty() {
         fields.push(view::field("url", json!(s("url")), "url"));
@@ -265,11 +302,20 @@ fn detail_event(row: &Row) -> Value {
     }
     let mut sections = Vec::new();
     if !s("body").trim().is_empty() {
+        let mut body = s("body");
+        if body.len() > 64 * 1024 {
+            let mut end = 64 * 1024;
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.truncate(end);
+            body.push('…');
+        }
         sections.push(view::view(
             "card",
             json!({
                 "title": view::m("pr.body"),
-                "fields": [view::field("description", json!(s("body")), "code")],
+                "fields": [view::field("description", json!(body), "code")],
             }),
         ));
     }
@@ -277,6 +323,7 @@ fn detail_event(row: &Row) -> Value {
         .as_array()
         .into_iter()
         .flatten()
+        .take(1000)
         .map(|f| {
             let path = f["path"].as_str().unwrap_or_default();
             json!({ "key": path, "cells": {
@@ -307,19 +354,8 @@ fn detail_event(row: &Row) -> Value {
                 .as_str()
                 .or(c["context"].as_str())
                 .unwrap_or("check");
-            let state = c["conclusion"]
-                .as_str()
-                .filter(|x| !x.is_empty())
-                .or(c["state"].as_str())
-                .or(c["status"].as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let tone = match state.as_str() {
-                "success" => "ok",
-                "failure" | "error" | "cancelled" | "timed_out" | "action_required" => "danger",
-                "neutral" | "skipped" | "stale" => "muted",
-                _ => "warn",
-            };
+            let state = rollup_state(c);
+            let tone = state_tone(&state);
             json!({ "key": format!("{i}:{name}"), "cells": {
                 "check": name, "state": view::cell(json!(state), Some(tone), None),
             }})
@@ -335,17 +371,16 @@ fn detail_event(row: &Row) -> Value {
             }),
         ));
     }
-    json!({
-        "repo": row.repo.name, "number": row.pr.number,
-        "key": format!("pr:{}", row_key(row)),
-        "view": view::view("card", json!({
-            "title": format!("#{} {}", row.pr.number, row.pr.title),
-            "subtitle": row.repo.name,
-            "badges": badges(row),
+    view::view(
+        "card",
+        json!({
+            "title": format!("#{number} {title}"),
+            "subtitle": repo,
+            "badges": badges,
             "fields": fields,
             "sections": sections,
-        })),
-    })
+        }),
+    )
 }
 
 fn review(row: &Row) -> Result<()> {

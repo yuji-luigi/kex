@@ -89,10 +89,12 @@ with `kex init --from -`; see [docs/gui-integration.md](docs/gui-integration.md)
 | Command | What it does |
 |---|---|
 | `kex` | menu |
-| `kex pull` | fetch + fast-forward every repo, list branches not merged into a prime branch yet |
+| `kex pull` | fetch + fast-forward every repo (`--repos` some), list branches not merged into a prime branch yet |
 | `kex run` | detect how to run each repo, start them together, Ctrl-C stops all |
 | `kex pr check` | open PRs of all repos in one list → detail → confirm → type to accept |
 | `kex status` | branch, ahead/behind and changes of every repo (`--json`) |
+| `kex git status\|branches\|fetch\|switch\|diff\|log` | one repo's git for programs: files, branches, diffs, commit graph; switch (`--stash`) and fetch |
+| `kex pr list\|view\|diff\|checks` | PRs through `gh`, as JSON for programs |
 | `kex push` | pick repos, push each one's current branch |
 | `kex doctor` | what kex found: paths, ids, remotes, hosting, `gh` state |
 | `kex init [dir]` (alias `add`) | set up repos: pick them in a tree; `--yes`, `--repos`, `--workspace`, `--from` skip it; `--dry-run` previews |
@@ -194,6 +196,8 @@ into that service; `repo` defaults to the Flutter one, so `r` / `R` / `q` work) 
 can do, rather than its version. Events: `hello`, `project`, `log` (`level`, `text`: everything a person would see),
 `prompt`, `error`, `pull` (per repo, with `unmerged` branches), `status`, `prs`, `merged`,
 `pushed`, `added`, `tree`, `workspaces`, `plan`, `pr`, `manifest`, `started`, `output`, `ready`, `exited`, `version`, `update_available`, `updated`,
+`git_status`, `branches`, `fetched`, `switched`, `diff`, `diff_file`, `log_page`, `checks`
+(the git and PR commands for programs: [docs/git-design.md](docs/git-design.md)),
 and always `exit` (`code`, `tone`) last.
 
 ## Releases

@@ -219,6 +219,13 @@ const COMMANDS: &[Cmd] = &[
                 label: "Switch to the prime branch first",
                 ..O
             },
+            Opt {
+                id: "repos",
+                label: "Repos",
+                placeholder: Some("api,web"),
+                pattern: Some(NAME),
+                ..O
+            },
         ],
         ..C
     },
@@ -300,6 +307,337 @@ const COMMANDS: &[Cmd] = &[
             label: "Only list",
             ..O
         }],
+        ..C
+    },
+    Cmd {
+        id: "git.status",
+        label: "Git status",
+        group: "git",
+        icon: "status",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "git.branches",
+        label: "Branches",
+        group: "git",
+        icon: "branch",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "git.fetch",
+        label: "Fetch",
+        group: "git",
+        icon: "fetch",
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "git.switch",
+        label: "Switch branch",
+        group: "git",
+        icon: "switch",
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "branch",
+                label: "Branch",
+                placeholder: Some("feature/login"),
+                min_length: Some(1),
+                max_length: Some(255),
+                ..O
+            },
+            Opt {
+                id: "stash",
+                label: "Stash changes first",
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "git.diff",
+        label: "Diff",
+        group: "git",
+        icon: "diff",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "staged",
+                label: "Staged",
+                ..O
+            },
+            Opt {
+                id: "base",
+                label: "Against branch",
+                placeholder: Some("main"),
+                min_length: Some(1),
+                max_length: Some(255),
+                ..O
+            },
+            Opt {
+                id: "file",
+                label: "File",
+                placeholder: Some("src/main.rs"),
+                ..O
+            },
+            Opt {
+                id: "stat",
+                label: "Only the files",
+                ..O
+            },
+            Opt {
+                id: "max_bytes",
+                label: "At most (bytes)",
+                max: Some(crate::gitcmd::MAX_DIFF_BYTES_LIMIT),
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "git.log",
+        label: "History",
+        group: "git",
+        icon: "graph",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "all",
+                label: "All branches",
+                ..O
+            },
+            Opt {
+                id: "max",
+                label: "Commits",
+                max: Some(crate::gitcmd::MAX_LOG),
+                ..O
+            },
+            Opt {
+                id: "skip",
+                label: "Skip",
+                max: Some(crate::gitcmd::MAX_SKIP),
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "pr.list",
+        label: "PRs",
+        group: "review",
+        icon: "pr",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "state",
+                label: "State",
+                ..O
+            },
+            Opt {
+                id: "limit",
+                label: "At most per repo",
+                max: Some(200),
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "pr.view",
+        label: "PR",
+        group: "review",
+        icon: "pr",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "number",
+                label: "PR number",
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "pr.diff",
+        label: "PR diff",
+        group: "review",
+        icon: "diff",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "number",
+                label: "PR number",
+                ..O
+            },
+            Opt {
+                id: "file",
+                label: "File",
+                placeholder: Some("src/main.rs"),
+                ..O
+            },
+            Opt {
+                id: "stat",
+                label: "Only the files",
+                ..O
+            },
+            Opt {
+                id: "max_bytes",
+                label: "At most (bytes)",
+                max: Some(crate::gitcmd::MAX_DIFF_BYTES_LIMIT),
+                ..O
+            },
+        ],
+        ..C
+    },
+    Cmd {
+        id: "pr.checks",
+        label: "PR checks",
+        group: "review",
+        icon: "checks",
+        read_only: true,
+        opts: &[
+            Opt {
+                id: "repo",
+                label: "Repo",
+                pattern: Some(NAME),
+                min_length: Some(1),
+                max_length: Some(40),
+                ..O
+            },
+            Opt {
+                id: "checkout",
+                label: "Checkout",
+                ..O
+            },
+            Opt {
+                id: "number",
+                label: "PR number",
+                ..O
+            },
+        ],
         ..C
     },
     Cmd {
@@ -462,6 +800,42 @@ const EVENT_TYPES: &[(&str, &str, &str)] = &[
         "kex init --dry-run: what would be written.",
     ),
     ("tree", "tree", "kex browse: a folder as a tree."),
+    (
+        "git_status",
+        "table",
+        "kex git status: one repo's branch, upstream and changed files.",
+    ),
+    (
+        "branches",
+        "table",
+        "kex git branches: local and remote-tracking branches.",
+    ),
+    (
+        "fetched",
+        "log",
+        "kex git fetch: the shared remote was fetched.",
+    ),
+    (
+        "switched",
+        "card",
+        "kex git switch: the repo is on another branch.",
+    ),
+    (
+        "diff",
+        "table",
+        "kex git diff / pr diff: the changed files of a diff.",
+    ),
+    (
+        "diff_file",
+        "card",
+        "kex git diff / pr diff: one file's hunks and lines.",
+    ),
+    (
+        "log_page",
+        "table",
+        "kex git log: one page of commits with parents and refs.",
+    ),
+    ("checks", "table", "kex pr checks: one PR's checks."),
     (
         "workspaces",
         "cards",

@@ -80,6 +80,11 @@ pub struct Project {
 
 /// §4.3: find the current repo, then every other repo of its project.
 pub fn resolve(cwd: &Path) -> Result<Project> {
+    resolve_with(cwd, true)
+}
+
+/// [`resolve`]; `save: false` doesn't write kex's registry (for read-only commands).
+pub fn resolve_with(cwd: &Path, save: bool) -> Result<Project> {
     let mut reg = Registry::load()?;
     let root = util::canon(&git::root(cwd)?);
     let current = match config::config_path(&root)? {
@@ -182,7 +187,7 @@ pub fn resolve(cwd: &Path) -> Result<Project> {
         );
     }
     let warnings = duplicate_warnings(&repos);
-    if let Err(e) = reg.save() {
+    if save && let Err(e) = reg.save() {
         warn!("kex: could not save the registry: {e:#}");
     }
     Ok(Project {

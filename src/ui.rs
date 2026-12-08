@@ -28,6 +28,7 @@ pub const FEATURES: &[&str] = &[
     "views",
     "init_prompts",
     "cli_events",
+    "git",
 ];
 
 static JSON: AtomicBool = AtomicBool::new(false);

@@ -76,6 +76,15 @@ pub fn doctor() -> Result<u8> {
     } else {
         util::yellow(gh::help(st))
     };
+    let need = format!("{}.{}", crate::exec::MIN_GIT.0, crate::exec::MIN_GIT.1);
+    let git_line = match crate::exec::git_version() {
+        Some((v, text)) if v >= crate::exec::MIN_GIT => util::green(text),
+        Some((_, text)) => util::yellow(format!(
+            "{text}: too old for `kex git` and `kex pr list|view|diff|checks` (they need {need}+)"
+        )),
+        None => util::yellow("not found"),
+    };
+    say!("git       {git_line}");
     say!("gh        {gh_line}");
     say!(
         "registry  {}",

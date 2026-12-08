@@ -3,14 +3,18 @@ mod ui;
 mod browse;
 mod cancel;
 mod config;
+mod diff;
 mod doctor;
+mod exec;
 mod flutter;
 mod gh;
 mod git;
+mod gitcmd;
 mod init;
 mod manifest;
 mod pr;
 mod project;
+mod prs;
 mod pull;
 mod push;
 mod registry;
@@ -118,6 +122,14 @@ enum Cmd {
         /// Switch clean repos to their default prime branch first
         #[arg(long)]
         prime: bool,
+        /// Only these repos, e.g. api,web
+        #[arg(long, value_delimiter = ',')]
+        repos: Option<Vec<String>>,
+    },
+    /// One repo's git: status, branches, diffs and history, switch and fetch (for programs)
+    Git {
+        #[command(subcommand)]
+        command: GitCmd,
     },
     /// Branch, ahead/behind and changed files of every repo
     Status,
@@ -185,6 +197,134 @@ enum PrCmd {
         #[arg(long)]
         list: bool,
     },
+    /// PRs of every repo, or of one (gh pr list)
+    List {
+        /// Only this repo
+        #[arg(long)]
+        repo: Option<String>,
+        /// This checkout of the repo (its folder), when it has several
+        #[arg(long, requires = "repo")]
+        checkout: Option<PathBuf>,
+        /// Which PRs
+        #[arg(long, default_value = "open", value_parser = ["open", "closed", "merged", "all"])]
+        state: String,
+        /// At most this many per repo
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+    },
+    /// One PR: description, files, checks (gh pr view)
+    View {
+        #[command(flatten)]
+        pr: PrArgs,
+    },
+    /// One PR's changes, file by file (gh pr diff)
+    Diff {
+        #[command(flatten)]
+        pr: PrArgs,
+        /// Only this file's changes
+        #[arg(long)]
+        file: Option<String>,
+        /// Only the list of files, without the changes
+        #[arg(long)]
+        stat: bool,
+        /// Read at most this many bytes of changes
+        #[arg(long, default_value_t = gitcmd::MAX_DIFF_BYTES as u64,
+              value_parser = clap::value_parser!(u64).range(1..=gitcmd::MAX_DIFF_BYTES_LIMIT))]
+        max_bytes: u64,
+    },
+    /// One PR's checks (gh pr checks)
+    Checks {
+        #[command(flatten)]
+        pr: PrArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct RepoArgs {
+    /// The repo (its name in the project)
+    #[arg(long)]
+    repo: String,
+    /// This checkout of the repo (its folder), when it has several
+    #[arg(long)]
+    checkout: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct PrArgs {
+    #[command(flatten)]
+    at: RepoArgs,
+    /// The PR's number
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    number: u64,
+}
+
+#[derive(Subcommand)]
+enum GitCmd {
+    /// Branch, upstream, ahead/behind and changed files (every repo without --repo)
+    Status {
+        /// Only this repo
+        #[arg(long)]
+        repo: Option<String>,
+        /// This checkout of the repo (its folder), when it has several
+        #[arg(long, requires = "repo")]
+        checkout: Option<PathBuf>,
+    },
+    /// Local and remote-tracking branches with their last commit
+    Branches {
+        #[command(flatten)]
+        at: RepoArgs,
+    },
+    /// Fetch the shared remote (updates remote-tracking branches only)
+    Fetch {
+        #[command(flatten)]
+        at: RepoArgs,
+    },
+    /// Switch to a branch; refuses with uncommitted changes unless --stash
+    Switch {
+        #[command(flatten)]
+        at: RepoArgs,
+        /// A local branch, or a remote one (origin/x) to create a local branch from
+        #[arg(long)]
+        branch: String,
+        /// Stash uncommitted changes (untracked files too) before switching
+        #[arg(long)]
+        stash: bool,
+    },
+    /// Changes: working tree (default), staged, or the branch against a base
+    Diff {
+        #[command(flatten)]
+        at: RepoArgs,
+        /// Staged changes (index against HEAD)
+        #[arg(long, conflicts_with = "base")]
+        staged: bool,
+        /// The branch against this one, from their merge base (like a PR)
+        #[arg(long)]
+        base: Option<String>,
+        /// Only this file's changes
+        #[arg(long)]
+        file: Option<String>,
+        /// Only the list of files, without the changes
+        #[arg(long)]
+        stat: bool,
+        /// Read at most this many bytes of changes
+        #[arg(long, default_value_t = gitcmd::MAX_DIFF_BYTES as u64,
+              value_parser = clap::value_parser!(u64).range(1..=gitcmd::MAX_DIFF_BYTES_LIMIT))]
+        max_bytes: u64,
+    },
+    /// Commits with parents and refs, for a commit graph, one page at a time
+    Log {
+        #[command(flatten)]
+        at: RepoArgs,
+        /// Every branch and remote-tracking branch, not only HEAD
+        #[arg(long)]
+        all: bool,
+        /// Commits in this page
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=gitcmd::MAX_LOG))]
+        max: u64,
+        /// Skip this many commits: the next page, from `next_skip`
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=gitcmd::MAX_SKIP))]
+        skip: u64,
+    },
 }
 
 fn hello() {
@@ -251,6 +391,13 @@ fn main() -> ExitCode {
                 );
             if cancelled {
                 130
+            } else if let Some(f) = e.downcast_ref::<exec::Fail>() {
+                if ui::json() {
+                    ui::emit("error", f.fields());
+                } else {
+                    eprintln!("kex: {f}");
+                }
+                f.code
             } else {
                 if ui::json() {
                     ui::emit("error", serde_json::json!({ "message": format!("{e:#}") }));
@@ -318,7 +465,32 @@ fn dispatch(cmd: Option<Cmd>) -> Result<u8> {
             all,
             offset,
         }),
-        Some(Cmd::Pull { all, prime }) => pull::run(all, prime),
+        Some(Cmd::Pull { all, prime, repos }) => pull::run(all, prime, repos),
+        Some(Cmd::Git { command }) => match command {
+            GitCmd::Status { repo, checkout } => gitcmd::status(repo, checkout),
+            GitCmd::Branches { at } => gitcmd::branches(at.repo, at.checkout),
+            GitCmd::Fetch { at } => gitcmd::fetch(at.repo, at.checkout),
+            GitCmd::Switch { at, branch, stash } => {
+                gitcmd::switch(at.repo, at.checkout, branch, stash)
+            }
+            GitCmd::Diff {
+                at,
+                staged,
+                base,
+                file,
+                stat,
+                max_bytes,
+            } => gitcmd::diff_cmd(gitcmd::DiffOpts {
+                repo: at.repo,
+                checkout: at.checkout,
+                staged,
+                base,
+                file,
+                stat,
+                max_bytes: max_bytes as usize,
+            }),
+            GitCmd::Log { at, all, max, skip } => gitcmd::log(at.repo, at.checkout, all, max, skip),
+        },
         Some(Cmd::Status) => pull::status(),
         Some(Cmd::Run {
             repos,
@@ -334,9 +506,30 @@ fn dispatch(cmd: Option<Cmd>) -> Result<u8> {
             force,
         }),
         Some(Cmd::Push { repos, yes }) => push::run(repos, yes),
-        Some(Cmd::Pr {
-            command: PrCmd::Check { list },
-        }) => pr::run(list),
+        Some(Cmd::Pr { command }) => match command {
+            PrCmd::Check { list } => pr::run(list),
+            PrCmd::List {
+                repo,
+                checkout,
+                state,
+                limit,
+            } => prs::list(repo, checkout, state, limit),
+            PrCmd::View { pr } => prs::show(pr.at.repo, pr.at.checkout, pr.number),
+            PrCmd::Diff {
+                pr,
+                file,
+                stat,
+                max_bytes,
+            } => prs::diff(
+                pr.at.repo,
+                pr.at.checkout,
+                pr.number,
+                file,
+                stat,
+                max_bytes as usize,
+            ),
+            PrCmd::Checks { pr } => prs::checks(pr.at.repo, pr.at.checkout, pr.number),
+        },
         Some(Cmd::Doctor) => doctor::doctor(),
         Some(Cmd::Scan { dir }) => doctor::scan(dir),
         Some(Cmd::Link { path }) => doctor::link(&path),
@@ -403,6 +596,7 @@ fn menu() -> Result<u8> {
         "pull" => Cmd::Pull {
             all: false,
             prime: false,
+            repos: None,
         },
         "run" => Cmd::Run {
             repos: None,
