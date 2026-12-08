@@ -239,3 +239,61 @@ pub fn git_fail(repo: &str, command: &str, out: &Out) -> Fail {
 pub fn spawn_fail(tool: &str, e: &std::io::Error) -> Fail {
     Fail::new("tool.missing", json!({ "tool": tool }), 3).detail(e.to_string())
 }
+
+/// The oldest git the program-facing commands work with: `status --show-stash` (2.35),
+/// `--end-of-options` (2.24), `%(worktreepath)` (2.23).
+pub const MIN_GIT: (u32, u32) = (2, 35);
+
+/// `git --version` → ((major, minor), "2.54.0"); `None` when git can't run.
+pub fn git_version() -> Option<((u32, u32), String)> {
+    let out = Command::new("git").arg("--version").output().ok()?;
+    parse_git_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// "git version 2.54.0 (Apple Git-157)", "git version 2.45.1.windows.1".
+pub fn parse_git_version(s: &str) -> Option<((u32, u32), String)> {
+    let v = s
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut it = v.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    Some(((major, minor), v.to_string()))
+}
+
+/// `Err(git.too_old)` (exit 3) when the installed git is older than [`MIN_GIT`].
+pub fn check_git() -> anyhow::Result<()> {
+    match git_version() {
+        Some((v, text)) if v < MIN_GIT => Err(Fail::new(
+            "git.too_old",
+            json!({ "version": text, "needed": format!("{}.{}", MIN_GIT.0, MIN_GIT.1) }),
+            3,
+        )
+        .into()),
+        Some(_) => Ok(()),
+        None => Err(Fail::new("tool.missing", json!({ "tool": "git" }), 3).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_git_versions() {
+        assert_eq!(
+            parse_git_version("git version 2.54.0 (Apple Git-157)\n")
+                .unwrap()
+                .0,
+            (2, 54)
+        );
+        assert_eq!(
+            parse_git_version("git version 2.45.1.windows.1").unwrap().0,
+            (2, 45)
+        );
+        assert!((2, 34) < MIN_GIT && (2, 35) >= MIN_GIT && (3, 0) > MIN_GIT);
+        assert!(parse_git_version("nope").is_none());
+    }
+}

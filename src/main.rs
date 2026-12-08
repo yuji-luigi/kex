@@ -322,7 +322,7 @@ enum GitCmd {
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=gitcmd::MAX_LOG))]
         max: u64,
         /// Skip this many commits: the next page, from `next_skip`
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=gitcmd::MAX_SKIP))]
         skip: u64,
     },
 }

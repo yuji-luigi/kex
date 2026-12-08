@@ -499,6 +499,7 @@ const COMMANDS: &[Cmd] = &[
             Opt {
                 id: "skip",
                 label: "Skip",
+                max: Some(crate::gitcmd::MAX_SKIP),
                 ..O
             },
         ],

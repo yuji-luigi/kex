@@ -3101,7 +3101,7 @@ case "$1 $2" in
   "pr list") cat "$D/list.json" ;;
   "pr view")
     if [ "$3" = 99 ]; then echo "GraphQL: Could not resolve to a PullRequest with the number of 99." >&2; exit 1; fi
-    if [ "$5" = files ]; then cat "$D/files.json"; else cat "$D/view.json"; fi ;;
+    if [ "$5" = files,changedFiles ]; then cat "$D/files.json"; else cat "$D/view.json"; fi ;;
   "pr diff") cat "$D/diff.patch" ;;
   "pr checks") cat "$D/checks.json"; exit 8 ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
@@ -3261,4 +3261,289 @@ fn pr_commands_without_gh_exit_3() {
     let ev = events(&stdout(&out));
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(fatal(&ev)["msg"], "gh.missing");
+}
+
+/// The newest stash's sha ("" when none) and the number of stashes.
+fn stashes(dir: &Path) -> (String, usize) {
+    let out = Command::new("git")
+        .args(["stash", "list", "--format=%H"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let list = stdout(&out);
+    (
+        list.lines().next().unwrap_or("").to_string(),
+        list.lines().count(),
+    )
+}
+
+#[test]
+fn git_switch_checks_everything_before_stashing() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    // dev is checked out in another worktree: refused, and nothing is stashed.
+    let other = env.root().join("api-dev");
+    git(
+        &api,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "dev"],
+    );
+    fs::write(api.join("README.md"), "wip").unwrap();
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &[
+            "git", "switch", "--repo", "api", "--branch", "dev", "--stash",
+        ],
+    );
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (1, Some("git.checked_out_elsewhere")),
+        "{ev:?}"
+    );
+    assert_eq!(stashes(&api).1, 0);
+    assert_eq!(fs::read_to_string(api.join("README.md")).unwrap(), "wip");
+}
+
+#[test]
+fn git_switch_that_fails_after_the_stash_says_where_the_changes_are() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    // A hook that refuses to move HEAD: the stash works, the switch then fails.
+    let hook = api.join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read old new ref; do [ \"$ref\" = HEAD ] && exit 1; done\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(api.join("README.md"), "wip").unwrap();
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &[
+            "git", "switch", "--repo", "api", "--branch", "dev", "--stash",
+        ],
+    );
+    assert_eq!(code, 1, "{ev:?}");
+    let e = fatal(&ev);
+    assert_eq!(e["msg"], "git.failed");
+    let (top, n) = stashes(&api);
+    assert_eq!(n, 1);
+    assert_eq!(e["stash"]["sha"], top.as_str());
+    assert!(e["detail"].as_str().unwrap().contains("stash@{0}"), "{e}");
+    git(&api, &["stash", "pop", "-q"]);
+    assert_eq!(fs::read_to_string(api.join("README.md")).unwrap(), "wip");
+}
+
+#[test]
+fn git_switch_with_only_submodule_changes_stashes_nothing() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let lib = env.repo("lib");
+    git(
+        &api,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&api, &["commit", "-qm", "add lib"]);
+    git(&api, &["branch", "next"]);
+    // An older stash of the user's, and changes only inside the submodule.
+    fs::write(api.join("README.md"), "old wip").unwrap();
+    git(&api, &["stash", "push", "-q", "-m", "mine"]);
+    let (mine, _) = stashes(&api);
+    fs::write(api.join("lib/README.md"), "changed inside").unwrap();
+
+    let (ev, code) = kj(&env, &api, &["git", "status", "--repo", "api"]);
+    assert_eq!(code, 0);
+    assert!(
+        all_of(&ev, "git_status", "files")
+            .iter()
+            .any(|f| f["path"] == "lib")
+    );
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &[
+            "git", "switch", "--repo", "api", "--branch", "next", "--stash",
+        ],
+    );
+    assert_eq!(code, 0, "{ev:?}");
+    assert_eq!(
+        find_event(&ev, "switched")["stash"],
+        serde_json::Value::Null,
+        "the user's stash isn't kex's"
+    );
+    assert_eq!(stashes(&api), (mine, 1));
+    assert_eq!(
+        fs::read_to_string(api.join("lib/README.md")).unwrap(),
+        "changed inside"
+    );
+}
+
+#[test]
+fn git_diff_staged_file_of_a_rename() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    git(&api, &["mv", "README.md", "READ ME.md"]);
+    for which in ["READ ME.md", "README.md"] {
+        let arg = format!("--file={which}");
+        let (ev, code) = kj(
+            &env,
+            &api,
+            &["git", "diff", "--repo", "api", "--staged", &arg],
+        );
+        assert_eq!(code, 0, "{ev:?}");
+        let files = all_of(&ev, "diff", "files");
+        assert_eq!(files.len(), 1, "{which}");
+        assert_eq!(
+            (files[0]["status"].as_str(), files[0]["old_path"].as_str()),
+            (Some("R"), Some("README.md"))
+        );
+        assert_eq!(find_event(&ev, "diff")["mode"], "staged");
+    }
+}
+
+#[test]
+fn pull_repos_takes_several_names() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let id = project_of(&api);
+    let web = env.repo("shop/web");
+    env.kex_ok(&web, &["init", "--yes", "--repo", "web", "--project", &id]);
+    let (ev, code) = kj(&env, &api, &["pull", "--repos", "api,web"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let mut repos: Vec<&str> = ev
+        .iter()
+        .filter(|e| e["type"] == "pull")
+        .map(|e| e["repo"].as_str().unwrap())
+        .collect();
+    repos.sort();
+    assert_eq!(repos, ["api", "web"]);
+    let (ev, _) = kj(&env, &api, &["pull", "--repos", "web"]);
+    assert_eq!(ev.iter().filter(|e| e["type"] == "pull").count(), 1);
+    let (ev, code) = kj(&env, &api, &["pull", "--repos", "web,nope"]);
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (2, Some("repo.unknown"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_diff_lists_every_file_of_the_patch() {
+    let env = Env::new();
+    let api = repo_with_remote(&env, "shop/api");
+    git(
+        &api,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/api.git",
+        ],
+    );
+    env.kex_ok(&api, &["init", "--yes", "--repo", "api"]);
+    let fake = env.root().join("fakegh");
+    let bin = fake_gh(&fake);
+    // 120 files in the patch; gh's `files` stops at 100.
+    let mut patch = String::new();
+    let mut listed = Vec::new();
+    for i in 0..120 {
+        patch.push_str(&format!("diff --git a/f{i:03}.txt b/f{i:03}.txt\nnew file mode 100644\n--- /dev/null\n+++ b/f{i:03}.txt\n@@ -0,0 +1 @@\n+line {i}\n"));
+        if i < 100 {
+            listed.push(serde_json::json!({ "path": format!("f{i:03}.txt"), "additions": 1, "deletions": 0 }));
+        }
+    }
+    fs::write(fake.join("diff.patch"), patch).unwrap();
+    fs::write(
+        fake.join("files.json"),
+        serde_json::json!({ "files": listed, "changedFiles": 120 }).to_string(),
+    )
+    .unwrap();
+    let mut view: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fake.join("view.json")).unwrap()).unwrap();
+    view["files"] = serde_json::json!(listed);
+    view["changedFiles"] = serde_json::json!(120);
+    fs::write(fake.join("view.json"), view.to_string()).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| -> (Vec<serde_json::Value>, i32) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let out = env.cmd(&api, &a).env("PATH", &path).output().unwrap();
+        (events(&stdout(&out)), out.status.code().unwrap_or(-1))
+    };
+
+    let (ev, code) = run(&["pr", "diff", "--repo", "api", "--number", "7"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let files = all_of(&ev, "diff", "files");
+    assert_eq!(files.len(), 120);
+    assert!(
+        files
+            .iter()
+            .all(|f| f["status"] == "A" && f["additions"] == 1)
+    );
+    assert_eq!(find_event(&ev, "diff")["truncated"], false);
+    assert_eq!(ev.iter().filter(|e| e["type"] == "diff_file").count(), 120);
+
+    // A file past --max-bytes still loads with --file.
+    let (ev, code) = run(&[
+        "pr",
+        "diff",
+        "--repo",
+        "api",
+        "--number",
+        "7",
+        "--max-bytes",
+        "200",
+        "--file",
+        "f119.txt",
+    ]);
+    assert_eq!(code, 0, "{ev:?}");
+    let f = find_event(&ev, "diff_file");
+    assert_eq!(
+        (f["file"].as_str(), f["truncated"].as_bool()),
+        (Some("f119.txt"), Some(false))
+    );
+    assert_eq!(f["hunks"][0]["lines"][0]["text"], "line 119");
+
+    // Without --file the cut is reported; files gh named past the cut have no status.
+    let (ev, _) = run(&[
+        "pr",
+        "diff",
+        "--repo",
+        "api",
+        "--number",
+        "7",
+        "--max-bytes",
+        "1000",
+    ]);
+    assert_eq!(find_event(&ev, "diff")["truncated"], true);
+    let files = all_of(&ev, "diff", "files");
+    assert!(
+        files
+            .iter()
+            .any(|f| f["status"].is_null() && f["truncated"] == true)
+    );
+
+    let (ev, _) = run(&["pr", "view", "--repo", "api", "--number", "7"]);
+    let pr = find_event(&ev, "pr");
+    assert_eq!(
+        (
+            pr["files_truncated"].as_bool(),
+            pr["changed_files"].as_u64()
+        ),
+        (Some(true), Some(120))
+    );
 }

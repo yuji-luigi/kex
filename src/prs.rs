@@ -13,7 +13,7 @@ use crate::project::Repo;
 use crate::{diff, gh, pr, ui, util, view};
 
 const LIST_FIELDS: &str = "number,title,headRefName,baseRefName,author,createdAt,updatedAt,isDraft,state,url,reviewDecision,additions,deletions,statusCheckRollup";
-const VIEW_FIELDS: &str = "number,title,body,author,baseRefName,headRefName,url,state,isDraft,createdAt,updatedAt,files,statusCheckRollup,reviewDecision,mergeable,additions,deletions";
+const VIEW_FIELDS: &str = "number,title,body,author,baseRefName,headRefName,url,state,isDraft,createdAt,updatedAt,files,changedFiles,statusCheckRollup,reviewDecision,mergeable,additions,deletions";
 const CHECK_FIELDS: &str = "name,state,bucket,link,workflow,startedAt,completedAt,description";
 const GH_CAP: usize = 32 * 1024 * 1024;
 
@@ -270,14 +270,17 @@ pub fn show(repo: String, checkout: Option<PathBuf>, number: u64) -> Result<u8> 
     )?;
     let mut ev = item(r, &d);
     let mut body = str_of(&d, "body").to_string();
-    if body.len() > 64 * 1024 {
+    let body_truncated = body.len() > 64 * 1024;
+    if body_truncated {
         let mut end = 64 * 1024;
         while !body.is_char_boundary(end) {
             end -= 1;
         }
         body.truncate(end);
+        body.push('…');
     }
     ev["body"] = json!(body);
+    ev["body_truncated"] = json!(body_truncated);
     ev["mergeable"] = d["mergeable"].clone();
     let files: Vec<Value> = d["files"]
         .as_array()
@@ -286,7 +289,10 @@ pub fn show(repo: String, checkout: Option<PathBuf>, number: u64) -> Result<u8> 
         .take(1000)
         .map(|f| json!({ "path": f["path"], "additions": f["additions"], "deletions": f["deletions"] }))
         .collect();
-    ev["files_truncated"] = json!(d["files"].as_array().map_or(0, Vec::len) > files.len());
+    // gh lists at most 100 files; `changedFiles` is how many there are.
+    let changed = d["changedFiles"].as_u64().unwrap_or(0);
+    ev["changed_files"] = d["changedFiles"].clone();
+    ev["files_truncated"] = json!(changed > files.len() as u64);
     ev["files"] = json!(files);
     let key = format!("pr:{}#{number}", r.name);
     ev["key"] = json!(key);
@@ -333,48 +339,82 @@ pub fn diff(
     on_github(r)?;
     p.print_header();
     let n = number.to_string();
+    // gh's `files` lists at most 100 files: it only adds counts. The list is the patch's.
     let d = json_of(
         r,
-        &["pr", "view", &n, "--json", "files"],
+        &["pr", "view", &n, "--json", "files,changedFiles"],
         "pr view",
         Some(number),
     )?;
-    let mut files: Vec<DFile> = d["files"]
+    let counts: std::collections::HashMap<&str, (Option<u32>, Option<u32>)> = d["files"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|f| DFile {
-            path: str_of(f, "path").to_string(),
-            status: "M".into(),
-            additions: f["additions"].as_u64().map(|x| x as u32),
-            deletions: f["deletions"].as_u64().map(|x| x as u32),
-            ..Default::default()
+        .map(|f| {
+            let n = |k: &str| f[k].as_u64().map(|x| x as u32);
+            (str_of(f, "path"), (n("additions"), n("deletions")))
         })
         .collect();
-    if let Some(f) = &file {
-        files.retain(|x| &x.path == f);
-        if files.is_empty() {
-            return Err(Fail::new("git.unknown_file", json!({ "file": f }), 2).into());
-        }
-    }
-    let out = run(r, &["pr", "diff", &n, "--color=never"], max_bytes)?;
+    // One file's changes may sit past --max-bytes: read up to the hard limit for it.
+    let cap = if file.is_some() {
+        gitcmd::MAX_DIFF_BYTES_LIMIT as usize
+    } else {
+        max_bytes
+    };
+    let out = run(r, &["pr", "diff", &n, "--color=never"], cap)?;
     if !out.ok && !out.capped {
         return Err(fail(r, "pr diff", Some(number), &out));
     }
-    let truncated = out.capped;
+    let mut truncated = out.capped;
     let mut patches = diff::parse(&out.stdout, diff::MAX_FILE_LINES, diff::MAX_FILE_BYTES);
-    if truncated && let Some(last) = patches.last_mut() {
-        last.truncated = true;
+    let last = patches.len().saturating_sub(1);
+    if truncated && let Some(p) = patches.last_mut() {
+        p.truncated = true;
     }
-    for f in files.iter_mut() {
-        match patches.iter().find(|p| p.path == f.path) {
-            Some(p) => {
-                f.status = p.status.to_string();
-                f.old_path = p.old_path.clone();
-                f.binary = p.binary;
-                f.truncated = p.truncated;
+    let mut files: Vec<DFile> = patches
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            // The file the byte limit cut through: its counts are gh's, when gh has them.
+            let (a, del) = match counts.get(p.path.as_str()) {
+                Some(c) if truncated && i == last => *c,
+                _ if p.binary => (None, None),
+                _ => (Some(p.additions), Some(p.deletions)),
+            };
+            DFile {
+                path: p.path.clone(),
+                old_path: p.old_path.clone(),
+                status: p.status.to_string(),
+                additions: a,
+                deletions: del,
+                binary: p.binary,
+                truncated: p.truncated,
             }
-            None => f.truncated = truncated,
+        })
+        .collect();
+    // Files past the byte limit that gh named: counts only, change unknown.
+    let listed: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    for f in d["files"].as_array().into_iter().flatten() {
+        let path = str_of(f, "path");
+        if truncated && !listed.contains(path) {
+            let (a, del) = counts[path];
+            files.push(DFile {
+                path: path.to_string(),
+                additions: a,
+                deletions: del,
+                truncated: true,
+                ..Default::default()
+            });
+        }
+    }
+    let changed = d["changedFiles"].as_u64();
+    if changed.is_some_and(|c| c > files.len() as u64) {
+        truncated = true;
+    }
+    if let Some(f) = &file {
+        files.retain(|x| &x.path == f || x.old_path.as_ref() == Some(f));
+        if files.is_empty() {
+            return Err(Fail::new("git.unknown_file", json!({ "file": f }), 2).into());
         }
     }
     gitcmd::emit_diff(DiffOut {
@@ -382,7 +422,7 @@ pub fn diff(
         id: format!("pr:{number}"),
         mode: "pr",
         title: view::msg("diff.title_pr", json!({ "number": number })),
-        extra: json!({ "pr": number }),
+        extra: json!({ "pr": number, "changed_files": changed }),
         files,
         patches,
         truncated,

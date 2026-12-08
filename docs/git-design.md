@@ -3,7 +3,8 @@
 A GUI (through a gateway on the same machine) shows each repo of a project with its status,
 branches, diffs, commit graph and PRs, and can switch, fetch, pull and push. kex gives it all
 of that as cli-events/1 JSON (`--json`). The GUI never runs git itself. `hello.features`
-has `"git"` when a kex has these commands.
+has `"git"` when a kex has these commands. They need **git 2.35** or newer (`git.too_old`,
+exit 3, otherwise); `kex doctor` shows the installed version.
 
 Principles (BLUEPRINT §6–§8): kex runs the real `git` and `gh` CLIs with **fixed argument
 lists** and machine output (`--porcelain=v2 -z`, `--format` with NUL separators, `--json`).
@@ -21,7 +22,7 @@ known checkouts.
 |---|---|---|
 | `kex git status [--repo]` (every repo without it) | `git status --porcelain=v2 --branch --show-stash -z --untracked-files=all`; the state files in the git folder (merge, rebase, …) | no |
 | `kex git branches --repo` | `git for-each-ref --format=… refs/heads refs/remotes` | no |
-| `kex git fetch --repo` | `git fetch --prune --quiet <upstream or origin>` | remote-tracking refs only |
+| `kex git fetch --repo` | `git fetch --prune --quiet --end-of-options <upstream or origin>` | remote-tracking refs only |
 | `kex git switch --repo --branch <b> [--stash]` | `git switch`, after `git stash push --include-untracked` with `--stash` | yes |
 | `kex git diff --repo [--staged \| --base <b>] [--file <path>] [--stat] [--max-bytes N]` | `git diff -M --no-color --no-ext-diff --no-textconv` with `--name-status -z`, `--numstat -z`, `--patch` | no |
 | `kex git log --repo [--all] [--max N] [--skip N]` | `git log --topo-order -z --decorate=full --format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D` | no |
@@ -38,14 +39,24 @@ Every read command is `read_only` in the manifest and doesn't save kex's registr
 - **switch**: `<b>` must be in the `branches` list: a local branch, or a remote-tracking
   `origin/feat` (then `git switch --track --create=feat --end-of-options
   refs/remotes/origin/feat`; refused with `git.local_exists` when a local `feat` exists).
-  Uncommitted changes to tracked files → `git.dirty` (with the files), unless `--stash`: then
-  kex stashes them, untracked files too, with the message `kex: before switching from <old>
-  to <b>` and reports the stash. kex never pops or drops a stash. A merge, rebase,
-  cherry-pick, revert or bisect in progress → `git.busy`. No detached checkouts.
+  Everything git would refuse is checked **before** anything is stashed: the branch list, a
+  merge, rebase, cherry-pick, revert or bisect in progress (`git.busy`, also a stopped
+  cherry-pick sequence), the branch checked out in another worktree
+  (`git.checked_out_elsewhere`). Then uncommitted changes to tracked files → `git.dirty`
+  (with the files), unless `--stash`: kex stashes them, untracked files too, with the
+  message `kex: before switching from <old> to <b>`, and reports the stash only when
+  `refs/stash` changed (a push that saved nothing reports none). Changes only inside a
+  submodule don't count: stash doesn't save them and switch keeps them. If the switch still
+  fails, the error carries `stash` and its `detail` says where the changes are. kex never pops
+  or drops a stash. No detached checkouts.
 - **diff**: default is the working tree against the index; `--staged` the index against
   HEAD; `--base <b>` HEAD against its merge base with `<b>` (like a PR). `--stat` sends files
   without hunks, `--file` one file's hunks (both paths of a rename): list first, then load a
   file when it is opened. Untracked files are in `git status`, not here.
+- **pr diff**: the file list is the patch's (gh's `files` stops at 100), with gh's counts
+  for a file the byte limit cut through; files gh names past the limit come with
+  `status: null`, and `changed_files` (gh's `changedFiles`) says how many there are. With
+  `--file`, kex reads up to the 16 MiB hard limit, so one file past `--max-bytes` still loads.
 - **log**: a page of `--max` commits (default 300, at most 2000), `--skip` for the next one
   (`next_skip`, and the view's `next` action). `--all` = every branch and remote-tracking
   ref (Git Graph's default), else HEAD only. kex sends commits with parents and refs; the GUI
@@ -84,7 +95,8 @@ interface Branches extends Parts {
               upstream: string | null; ahead: number; behind: number; gone: boolean;
               current: boolean; commit: Commit }[];
 }
-interface Commit { sha: string; subject: string; author: string; date: string }
+interface Commit { sha: string; subject: string; author: string;   // author's name
+                  authored_at: string; committed_at: string }        // RFC 3339
 interface Fetched { type: "fetched"; repo: string; path: string; remote: string }
 interface Switched { type: "switched"; repo: string; path: string;
                      from: string | null; to: string; created: boolean;
@@ -92,12 +104,12 @@ interface Switched { type: "switched"; repo: string; path: string;
 interface Diff extends Parts {
   type: "diff"; repo: string; path: string;
   mode: "worktree" | "staged" | "base" | "pr";
-  base?: string; merge_base?: string; pr?: number;
+  base?: string; merge_base?: string; pr?: number; changed_files?: number | null;
   stat: boolean; truncated: boolean;   // truncated: the patch hit --max-bytes
   files: DiffFile[];
 }
 interface DiffFile { path: string; old_path: string | null;
-                     status: "A" | "M" | "D" | "R" | "C" | "T" | "U";
+                     status: "A" | "M" | "D" | "R" | "C" | "T" | "U" | null; // null: unknown
                      additions: number | null; deletions: number | null;  // null: binary
                      binary: boolean; truncated: boolean }
 /** One per file with changes, after the `diff` lines (not with --stat). */
@@ -121,7 +133,8 @@ interface LogPage extends Parts {
 // PRs: `kex pr list` sends `prs` (in parts, `items`) and `kex pr view` a `pr` event, both
 // with kex pr check's fields plus state, url, updated_at, review_decision, additions,
 // deletions, checks: { total, pass, fail, pending, skipped }; `pr` also has title, head,
-// base, author, draft, created_at, body, mergeable, files, files_truncated.
+// base, author, draft, created_at, body (cut at 64 KiB with "…"), body_truncated,
+// mergeable, files (gh's first 100), changed_files, files_truncated.
 interface Checks extends Parts {
   type: "checks"; repo: string; number: number;
   checks: { name: string; workflow: string | null; state: string;
@@ -140,7 +153,7 @@ a cut `log_page` has a `next` navigation action (`git.log` is `read_only`).
 Limits: a diff reads at most 2 MiB of patch (`--max-bytes`, up to 16 MiB); a file keeps at
 most 5,000 lines and 256 KiB of patch; cut files and diffs say `truncated: true`, and their
 `additions` / `deletions` stay complete. Bytes that aren't UTF-8 are replaced; subjects and
-paths over 2,000 bytes are cut with `…`.
+commit subjects over 2,000 bytes are cut with `…`; paths never are (`--file` takes them whole).
 
 ## 3. Errors and exit codes
 
@@ -157,19 +170,20 @@ A failure is a fatal `error` with a stable `msg` (and `params`), git's or gh's o
 | `git.unknown_file` | `--file` isn't in the diff | 2 |
 | `git.dirty` | switch with changes and no `--stash` (`params.n`, and `files`: up to 100 paths) | 1 |
 | `git.busy` | a merge, rebase, … in progress (`params.state`) | 1 |
+| `git.checked_out_elsewhere` | the branch is checked out in another worktree | 1 |
 | `git.locked` | another git process holds `index.lock` | 1 |
 | `git.failed` | any other git failure (network, hook, conflict, timeout); `stash` when a stash was made first | 1 |
 | `git.no_remote` / `git.no_merge_base` | fetch without a remote / a base with no common commit | 1 |
 | `pr.not_found` | no such PR | 1 |
 | `gh.failed` | any other gh failure | 1 |
-| `gh.missing` / `gh.logged_out` / `gh.not_github` / `tool.missing` | as named | 3 |
+| `gh.missing` / `gh.logged_out` / `gh.not_github` / `tool.missing` / `git.too_old` | as named | 3 |
 
 ## 4. Safety
 
 - **Fixed argv.** Every git/gh call is a literal list in kex's code. Caller values go in only
   after validation: repo names by pattern, branches must be in the ref list kex just read
   (and are passed as full ref names or after `--end-of-options`), numbers are parsed as
-  integers with ranges, `--file` must be a path of the diff and is passed after `--` with
+  integers with ranges (`--skip` up to 100,000,000), `--file` must be a path of the diff and is passed after `--` with
   `--literal-pathspecs`. Nothing a caller sends can become a git or gh option.
 - **Environment** for every call: `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`,
   `GIT_PAGER=cat`, `LC_ALL=C`, `--no-pager -c color.ui=false -c core.quotepath=off`; reads also
@@ -189,7 +203,10 @@ A failure is a fatal `error` with a stable `msg` (and `params`), git's or gh's o
 
 `tests/cli.rs`: temp repos with a bare origin on disk (no network): status of every kind,
 merge state, long lists in parts; branches and their switch actions; switch clean / dirty /
-`--stash` / remote-only / local exists / busy; diff in every mode, renames, binary, odd file
+`--stash` / remote-only / local exists / busy / checked out in another worktree / failing
+after the stash (a `reference-transaction` hook) / only submodule changes next to an older
+stash; `diff --staged --file` on both paths of a rename; a PR of 120 files (gh lists 100)
+and `--file` past the byte limit; `pull --repos` with two names and an unknown one; diff in every mode, renames, binary, odd file
 names, the size limit; log pages, merges, refs, an empty repo; fetch and `pull --repos`; push
 to a protected branch through the JSON prompt (wrong answer, right answer, stdin closed);
 PRs with a fake `gh` on `PATH` that logs its argv, checked to be exactly the expected list;

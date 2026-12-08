@@ -165,6 +165,14 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ),
     ("git.busy", "{repo} is in the middle of a {state}"),
     (
+        "git.checked_out_elsewhere",
+        "{branch} is checked out in another worktree: {path}",
+    ),
+    (
+        "git.too_old",
+        "git {version} is too old for kex's git commands: they need git {needed} or newer",
+    ),
+    (
         "git.locked",
         "another git process is using {repo} (index.lock)",
     ),

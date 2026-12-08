@@ -181,7 +181,7 @@ Options (types from clap unless marked *annotation*):
 | git.diff, pr.diff | `max_bytes` | `--max-bytes` | integer | At most (bytes) | default 2097152, 1–16777216 |
 | git.log | `all` | `--all` | boolean | All branches | |
 | git.log | `max` | `--max` | integer | Commits | default 300, 1–2000 |
-| git.log | `skip` | `--skip` | integer | Skip | default 0 |
+| git.log | `skip` | `--skip` | integer | Skip | default 0, at most 100000000 |
 | pr.list | `state` | `--state` | choice | State | `open` (default) `closed` `merged` `all` |
 | pr.list | `limit` | `--limit` | integer | At most per repo | default 30, 1–200 |
 | pr.view/diff/checks | `number` | `--number` | integer | PR number | required, ≥ 1 |

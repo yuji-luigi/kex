@@ -21,6 +21,8 @@ pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DIFF_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 /// Largest `--max` of a log page.
 pub const MAX_LOG: u64 = 2000;
+/// Largest `--skip` of a log page.
+pub const MAX_SKIP: u64 = 100_000_000;
 /// Output of a read kept at most (status, branches, log).
 const READ_CAP: usize = 32 * 1024 * 1024;
 /// A subject or path longer than this is cut (a line stays under 1 MiB).
@@ -31,6 +33,7 @@ const MAX_TEXT: usize = 2000;
 /// The project around the current folder. Read commands don't save kex's registry, so a
 /// GUI may refresh them freely (`read_only` in the manifest).
 pub fn open(save: bool) -> Result<Project> {
+    exec::check_git()?;
     project::resolve_with(&std::env::current_dir()?, save)
 }
 
@@ -159,6 +162,9 @@ pub struct FileSt {
     pub index: char,
     pub worktree: char,
     pub kind: &'static str,
+    /// Only the content of a submodule changed (modified or untracked files inside it, not
+    /// its commit): `git stash` doesn't save that, and `git switch` keeps it.
+    pub submodule_content: bool,
 }
 
 #[derive(Debug, Default)]
@@ -174,11 +180,13 @@ pub struct St {
 }
 
 impl St {
-    /// Files with uncommitted changes to tracked files (untracked ones don't count).
+    /// Files with uncommitted changes to tracked files: what a switch would carry along or
+    /// trip over, and what `git stash` saves. Untracked files and changes inside a submodule
+    /// don't count.
     pub fn dirty(&self) -> Vec<&FileSt> {
         self.files
             .iter()
-            .filter(|f| f.kind != "untracked")
+            .filter(|f| f.kind != "untracked" && !f.submodule_content)
             .collect()
     }
 }
@@ -191,6 +199,9 @@ pub fn parse_status(out: &[u8]) -> St {
     let xy = |s: &str| {
         let mut c = s.chars();
         (c.next().unwrap_or('.'), c.next().unwrap_or('.'))
+    };
+    let content_only = |sub: &str, index: char| {
+        sub.starts_with('S') && sub.chars().nth(1) == Some('.') && index == '.'
     };
     while i < toks.len() {
         let t = &toks[i];
@@ -227,6 +238,7 @@ pub fn parse_status(out: &[u8]) -> St {
                         index: x,
                         worktree: y,
                         kind: "changed",
+                        submodule_content: content_only(f[2], x),
                     });
                 }
             }
@@ -242,6 +254,7 @@ pub fn parse_status(out: &[u8]) -> St {
                         index: x,
                         worktree: y,
                         kind: "renamed",
+                        submodule_content: false,
                     });
                 }
             }
@@ -255,6 +268,7 @@ pub fn parse_status(out: &[u8]) -> St {
                         index: x,
                         worktree: y,
                         kind: "unmerged",
+                        submodule_content: false,
                     });
                 }
             }
@@ -264,6 +278,7 @@ pub fn parse_status(out: &[u8]) -> St {
                 index: '?',
                 worktree: '?',
                 kind: "untracked",
+                submodule_content: false,
             }),
             _ => {}
         }
@@ -293,6 +308,16 @@ fn repo_state(r: &Repo) -> Option<&'static str> {
     .into_iter()
     .find(|(f, _)| dir.join(f).exists())
     .map(|(_, s)| s)
+    .or_else(|| {
+        // A cherry-pick or revert of several commits, stopped between two of them.
+        let todo = std::fs::read_to_string(dir.join("sequencer/todo")).ok()?;
+        let first = todo.split_whitespace().next().unwrap_or("pick");
+        Some(if first.starts_with("revert") {
+            "revert"
+        } else {
+            "cherry_pick"
+        })
+    })
 }
 
 pub fn read_status(r: &Repo) -> Result<St> {
@@ -321,7 +346,7 @@ fn status_lines(r: &Repo, st: &St) {
         .iter()
         .map(|f| {
             json!({
-                "path": cut(&f.path), "old_path": f.old_path.as_deref().map(cut),
+                "path": f.path, "old_path": f.old_path,
                 "index": f.index.to_string(), "worktree": f.worktree.to_string(), "kind": f.kind,
             })
         })
@@ -333,7 +358,7 @@ fn status_lines(r: &Repo, st: &St) {
             let mut row = json!({
                 "key": f.path,
                 "cells": {
-                    "file": cut(&f.path),
+                    "file": f.path,
                     "index": f.index.to_string(), "worktree": f.worktree.to_string(),
                 },
             });
@@ -346,7 +371,7 @@ fn status_lines(r: &Repo, st: &St) {
                 _ => {}
             }
             if let Some(o) = &f.old_path {
-                row["detail"] = json!(format!("← {}", cut(o)));
+                row["detail"] = json!(format!("← {o}"));
             }
             row
         })
@@ -435,7 +460,9 @@ pub struct Br {
     pub sha: String,
     pub subject: String,
     pub author: String,
-    pub date: String,
+    /// Author and committer dates of the last commit (RFC 3339).
+    pub authored_at: String,
+    pub committed_at: String,
 }
 
 impl Br {
@@ -464,7 +491,7 @@ fn remotes(r: &Repo) -> Vec<String> {
 }
 
 pub fn read_branches(r: &Repo) -> Result<Vec<Br>> {
-    let fmt = "--format=%(refname)%00%(symref)%00%(objectname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(authorname)%00%(committerdate:iso-strict)%00%(subject)";
+    let fmt = "--format=%(refname)%00%(symref)%00%(objectname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(authorname)%00%(authordate:iso-strict)%00%(committerdate:iso-strict)%00%(subject)";
     let out = run_ok(
         r,
         true,
@@ -476,7 +503,7 @@ pub fn read_branches(r: &Repo) -> Result<Vec<Br>> {
     let mut list = Vec::new();
     for line in out.text().lines() {
         let f: Vec<&str> = line.split('\0').collect();
-        if f.len() != 9 || !f[1].is_empty() {
+        if f.len() != 10 || !f[1].is_empty() {
             continue; // symbolic refs (origin/HEAD)
         }
         let (name, remote) = if let Some(n) = f[0].strip_prefix("refs/heads/") {
@@ -508,9 +535,10 @@ pub fn read_branches(r: &Repo) -> Result<Vec<Br>> {
             gone,
             current: f[5] == "*",
             sha: f[2].to_string(),
-            subject: cut(f[8]),
+            subject: cut(f[9]),
             author: f[6].to_string(),
-            date: f[7].to_string(),
+            authored_at: f[7].to_string(),
+            committed_at: f[8].to_string(),
         });
     }
     Ok(list)
@@ -539,7 +567,10 @@ pub fn branches(repo: String, checkout: Option<PathBuf>) -> Result<u8> {
             json!({
                 "name": b.name, "remote": b.remote, "upstream": b.upstream,
                 "ahead": b.ahead, "behind": b.behind, "gone": b.gone, "current": b.current,
-                "commit": { "sha": b.sha, "subject": b.subject, "author": b.author, "date": b.date },
+                "commit": {
+                    "sha": b.sha, "subject": b.subject, "author": b.author,
+                    "authored_at": b.authored_at, "committed_at": b.committed_at,
+                },
             })
         })
         .collect();
@@ -562,7 +593,7 @@ pub fn branches(repo: String, checkout: Option<PathBuf>) -> Result<u8> {
                     "branch": b.name,
                     "ahead": view::count(u64::from(b.ahead), "info"),
                     "behind": view::count(u64::from(b.behind), "warn"),
-                    "last_commit": b.subject, "author": b.author, "date": b.date,
+                    "last_commit": b.subject, "author": b.author, "date": b.committed_at,
                 },
                 "badges": badges,
             });
@@ -623,7 +654,7 @@ pub fn fetch(repo: String, checkout: Option<PathBuf>) -> Result<u8> {
     let out = run(
         r,
         false,
-        &["fetch", "--prune", "--quiet", &remote],
+        &["fetch", "--prune", "--quiet", "--end-of-options", &remote],
         exec::NETWORK,
         1024 * 1024,
     )?;
@@ -685,6 +716,20 @@ pub fn switch(repo: String, checkout: Option<PathBuf>, branch: String, stash: bo
         switched_line(r, &key, from.as_deref(), &local, false, None);
         return Ok(0);
     }
+    // Everything git would refuse is checked before kex stashes anything.
+    if !create {
+        let out = run_ok(
+            r,
+            true,
+            &["for-each-ref", "--format=%(worktreepath)", &found.refname()],
+            "for-each-ref",
+        )?;
+        let other = out.text().trim().to_string();
+        if !other.is_empty() && util::canon(Path::new(&other)) != r.path {
+            let params = json!({ "branch": local, "path": other });
+            return Err(Fail::new("git.checked_out_elsewhere", params, 1).into());
+        }
+    }
     let dirty = st.dirty();
     if !dirty.is_empty() && !stash {
         let files: Vec<&str> = dirty.iter().map(|f| f.path.as_str()).take(100).collect();
@@ -694,6 +739,7 @@ pub fn switch(repo: String, checkout: Option<PathBuf>, branch: String, stash: bo
     }
     let mut stashed = None;
     if !dirty.is_empty() {
+        let before = stash_top(r)?;
         let message = format!(
             "kex: before switching from {} to {local}",
             from.as_deref().unwrap_or("(detached)")
@@ -711,17 +757,11 @@ pub fn switch(repo: String, checkout: Option<PathBuf>, branch: String, stash: bo
             ],
             "stash push",
         )?;
-        let sha = run(
-            r,
-            true,
-            &["rev-parse", "--verify", "--quiet", "refs/stash"],
-            exec::LOCAL,
-            4096,
-        )?
-        .text()
-        .trim()
-        .to_string();
-        stashed = Some(json!({ "ref": "stash@{0}", "sha": sha, "message": message }));
+        let after = stash_top(r)?;
+        // Only a new stash is kex's: `git stash push` may save nothing and exit 0.
+        if !after.is_empty() && after != before {
+            stashed = Some(json!({ "ref": "stash@{0}", "sha": after, "message": message }));
+        }
     }
     let create_arg = format!("--create={local}");
     let refname = found.refname();
@@ -753,6 +793,22 @@ pub fn switch(repo: String, checkout: Option<PathBuf>, branch: String, stash: bo
     }
     switched_line(r, &key, from.as_deref(), &local, create, stashed);
     Ok(0)
+}
+
+/// The newest stash's sha, or "" when there is none.
+fn stash_top(r: &Repo) -> Result<String> {
+    let out = run(
+        r,
+        true,
+        &["rev-parse", "--verify", "--quiet", "refs/stash"],
+        exec::LOCAL,
+        4096,
+    )?;
+    Ok(if out.ok {
+        out.text().trim().to_string()
+    } else {
+        String::new()
+    })
 }
 
 fn switched_line(
@@ -830,6 +886,7 @@ pub struct DFile {
 fn parse_name_status(b: &[u8]) -> Vec<DFile> {
     let t = split0(b);
     let mut out: Vec<DFile> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut i = 0;
     while i + 1 < t.len() {
         let s = &t[i];
@@ -846,7 +903,7 @@ fn parse_name_status(b: &[u8]) -> Vec<DFile> {
             });
             i += 3;
         } else {
-            if !out.iter().any(|f| f.path == t[i + 1]) {
+            if seen.insert(t[i + 1].clone()) {
                 out.push(DFile {
                     path: t[i + 1].clone(),
                     status: letter,
@@ -860,6 +917,11 @@ fn parse_name_status(b: &[u8]) -> Vec<DFile> {
 }
 
 fn apply_numstat(files: &mut [DFile], b: &[u8]) {
+    let at: std::collections::HashMap<String, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.clone(), i))
+        .collect();
     let t = split0(b);
     let mut i = 0;
     while i < t.len() {
@@ -878,7 +940,7 @@ fn apply_numstat(files: &mut [DFile], b: &[u8]) {
         } else {
             path.to_string()
         };
-        if let Some(x) = files.iter_mut().find(|x| x.path == path) {
+        if let Some(x) = at.get(&path).map(|i| &mut files[*i]) {
             x.binary = a == "-";
             x.additions = a.parse().ok();
             x.deletions = d.parse().ok();
@@ -888,7 +950,9 @@ fn apply_numstat(files: &mut [DFile], b: &[u8]) {
 
 pub fn file_json(f: &DFile) -> Value {
     json!({
-        "path": cut(&f.path), "old_path": f.old_path.as_deref().map(cut), "status": f.status,
+        "path": f.path, "old_path": f.old_path,
+        // "": unknown (a PR file past the byte limit)
+        "status": (!f.status.is_empty()).then_some(&f.status),
         "additions": f.additions, "deletions": f.deletions, "binary": f.binary,
         "truncated": f.truncated,
     })
@@ -928,13 +992,13 @@ pub fn emit_diff(d: DiffOut) {
             let mut row = json!({
                 "key": f.path,
                 "cells": {
-                    "file": cut(&f.path), "status": f.status,
+                    "file": f.path, "status": (!f.status.is_empty()).then_some(&f.status),
                     "additions": count(f.additions, "ok"), "deletions": count(f.deletions, "danger"),
                 },
                 "badges": badges,
             });
             if let Some(o) = &f.old_path {
-                row["detail"] = json!(format!("← {}", cut(o)));
+                row["detail"] = json!(format!("← {o}"));
             }
             row
         })
@@ -977,18 +1041,20 @@ pub fn emit_diff(d: DiffOut) {
     if d.stat {
         return;
     }
+    let by_path: std::collections::HashMap<&str, &diff::FilePatch> =
+        d.patches.iter().map(|p| (p.path.as_str(), p)).collect();
     for f in &d.files {
-        let Some(p) = d.patches.iter().find(|p| p.path == f.path) else {
+        let Some(p) = by_path.get(f.path.as_str()) else {
             continue;
         };
         let fkey = format!("diff_file:{}:{}:{}", r.path.display(), d.id, f.path);
         let mut line = json!({
-            "repo": r.name, "mode": d.mode, "file": cut(&f.path),
-            "old_file": f.old_path.as_deref().map(cut), "status": f.status,
+            "repo": r.name, "mode": d.mode, "file": f.path,
+            "old_file": f.old_path, "status": f.status,
             "additions": f.additions, "deletions": f.deletions, "binary": f.binary || p.binary,
             "truncated": f.truncated || p.truncated, "hunks": p.hunks_json(), "key": fkey,
             "view": view::view("card", json!({
-                "title": cut(&f.path),
+                "title": f.path,
                 "fields": [view::field("patch", json!(p.text), "code")],
             })),
         });
@@ -1092,8 +1158,10 @@ pub fn diff_cmd(o: DiffOpts) -> Result<u8> {
         if truncated && let Some(last) = patches.last_mut() {
             last.truncated = true;
         }
+        let by_path: std::collections::HashMap<&str, &diff::FilePatch> =
+            patches.iter().map(|p| (p.path.as_str(), p)).collect();
         for f in files.iter_mut() {
-            match patches.iter().find(|p| p.path == f.path) {
+            match by_path.get(f.path.as_str()) {
                 Some(p) => f.truncated = p.truncated,
                 None => f.truncated = truncated,
             }
@@ -1170,7 +1238,7 @@ pub fn log(repo: String, checkout: Option<PathBuf>, all: bool, max: u64, skip: u
             "--topo-order",
             "-z",
             "--decorate=full",
-            "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D",
+            "--format=%H%x00%P%x00%an%x00%aI%x00%cI%x00%s%x00%D",
             &count,
             &skip_arg,
         ];
@@ -1178,11 +1246,12 @@ pub fn log(repo: String, checkout: Option<PathBuf>, all: bool, max: u64, skip: u
         args.push("--");
         let out = run_ok(r, true, &args, "log")?;
         let t = split0(&out.stdout);
-        for c in t.chunks(6).filter(|c| c.len() == 6) {
+        for c in t.chunks(7).filter(|c| c.len() == 7) {
             commits.push(json!({
                 "sha": c[0].trim_start_matches('\n'),
                 "parents": c[1].split_whitespace().collect::<Vec<_>>(),
-                "author": c[2], "date": c[3], "subject": cut(&c[4]), "refs": parse_refs(&c[5]),
+                "author": c[2], "authored_at": c[3], "committed_at": c[4],
+                "subject": cut(&c[5]), "refs": parse_refs(&c[6]),
             }));
         }
     }
@@ -1211,7 +1280,7 @@ pub fn log(repo: String, checkout: Option<PathBuf>, all: bool, max: u64, skip: u
                 "key": sha,
                 "cells": {
                     "commit": &sha[..sha.len().min(8)], "subject": c["subject"],
-                    "author": c["author"], "date": c["date"],
+                    "author": c["author"], "date": c["authored_at"],
                 },
                 "badges": badges,
             })
