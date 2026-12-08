@@ -378,6 +378,8 @@ pub fn diff(
             // The file the byte limit cut through: its counts are gh's, when gh has them.
             let (a, del) = match counts.get(p.path.as_str()) {
                 Some(c) if truncated && i == last => *c,
+                // Cut through and not in gh's first 100: the partial counts would be wrong.
+                None if truncated && i == last => (None, None),
                 _ if p.binary => (None, None),
                 _ => (Some(p.additions), Some(p.deletions)),
             };
@@ -414,7 +416,15 @@ pub fn diff(
     if let Some(f) = &file {
         files.retain(|x| &x.path == f || x.old_path.as_ref() == Some(f));
         if files.is_empty() {
-            return Err(Fail::new("git.unknown_file", json!({ "file": f }), 2).into());
+            if !truncated {
+                return Err(Fail::new("git.unknown_file", json!({ "file": f }), 2).into());
+            }
+            // Past every limit kex can read: it may be in the PR, kex can't tell.
+            files.push(DFile {
+                path: f.clone(),
+                truncated: true,
+                ..Default::default()
+            });
         }
     }
     gitcmd::emit_diff(DiffOut {
