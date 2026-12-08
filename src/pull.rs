@@ -316,8 +316,16 @@ pub fn unmerged(r: &Repo, all: bool, merged: &HashSet<String>) -> Result<Vec<Bra
     Ok(out)
 }
 
-pub fn run(all: bool, to_prime: bool) -> Result<u8> {
+pub fn run(all: bool, to_prime: bool, only: Option<Vec<String>>) -> Result<u8> {
     let p = project::resolve(&std::env::current_dir()?)?;
+    if let Some(names) = &only {
+        for n in names {
+            if p.checkouts(n).is_empty() {
+                let params = serde_json::json!({ "repo": n });
+                return Err(crate::exec::Fail::new("repo.unknown", params, 2).into());
+            }
+        }
+    }
     p.print_header();
     let gh_ready = gh::state() == gh::State::Ready;
     let mut seen = HashSet::new();
@@ -325,6 +333,7 @@ pub fn run(all: bool, to_prime: bool) -> Result<u8> {
     let jobs: Vec<(&Repo, bool)> = p
         .repos
         .iter()
+        .filter(|r| only.as_ref().is_none_or(|o| o.contains(&r.name)))
         .map(|r| (r, seen.insert(r.repo_id.clone())))
         .collect();
     let results = util::parallel(&jobs, |(r, report)| {

@@ -118,6 +118,16 @@ The menu (`kex` with no command) isn't in `commands`: a client builds its own me
 | `push` | `push` | Push | sync | `push` | yes¹ | no | |
 | `run` | `run` | Run | run | `run` | yes¹ | yes | `stop: {"type":"stop"}` |
 | `pr.check` | `pr check` | Review PRs | review | `pr` | yes | no | |
+| `pr.list` | `pr list` | PRs | review | `pr` | no | no | `read_only` |
+| `pr.view` | `pr view` | PR | review | `pr` | no | no | `read_only` |
+| `pr.diff` | `pr diff` | PR diff | review | `diff` | no | no | `read_only` |
+| `pr.checks` | `pr checks` | PR checks | review | `checks` | no | no | `read_only` |
+| `git.status` | `git status` | Git status | git | `status` | no | no | `read_only` |
+| `git.branches` | `git branches` | Branches | git | `branch` | no | no | `read_only`; rows have a Switch action |
+| `git.fetch` | `git fetch` | Fetch | git | `fetch` | no | no | |
+| `git.switch` | `git switch` | Switch branch | git | `switch` | no | no | |
+| `git.diff` | `git diff` | Diff | git | `diff` | no | no | `read_only` |
+| `git.log` | `git log` | History | git | `graph` | no | no | `read_only`; `next` pages |
 | `doctor` | `doctor` | Doctor | info | `doctor` | no | no | |
 | `update` | `update` | Update kex | meta | `update` | yes | no | |
 | `manifest` | `manifest` | Manifest | meta | `manifest` | no | no | `read_only` |
@@ -126,7 +136,9 @@ The menu (`kex` with no command) isn't in `commands`: a client builds its own me
 ¹ Besides their own questions, they ask "`<repo>` has N clones. Which one?" when a repo is
 checked out twice.
 
-`read_only` is set only on `browse` and `manifest`: they ask nothing and write nothing.
+`read_only` is set on `browse`, `manifest` and the read commands for programs (`git.status`,
+`git.branches`, `git.diff`, `git.log`, `pr.list`, `pr.view`, `pr.diff`, `pr.checks`, see
+[git-design.md](git-design.md)): they ask nothing and write nothing, not even kex's registry.
 `status` and `doctor` ask nothing either but may update kex's registry of where repos are (a
 file), so they don't get it. The tree's navigation (`open`, `up`, `next`) runs `browse`, so a
 client may follow it without a confirm.
@@ -157,6 +169,22 @@ Options (types from clap unless marked *annotation*):
 | browse | `offset` | `--offset` | integer | Skip | default 0, `min 0` |
 | pull | `all` | `--all` | boolean | Also old branches | |
 | pull | `prime` | `--prime` | boolean | Switch to the prime branch first | |
+| pull | `repos` | `--repos` | list | Repos | as run |
+| git.*, pr.view/diff/checks | `repo` | `--repo` | string | Repo | `pattern ^[a-z0-9][a-z0-9-]*$`, 1–40; required except on git.status, pr.list |
+| git.*, pr.* (not check) | `checkout` | `--checkout` | path | Checkout | must be a known checkout of the repo |
+| git.switch | `branch` | `--branch` | string | Branch | required, 1–255; must be in the branch list |
+| git.switch | `stash` | `--stash` | boolean | Stash changes first | |
+| git.diff | `staged` | `--staged` | boolean | Staged | conflicts with `base` |
+| git.diff | `base` | `--base` | string | Against branch | 1–255; must be in the branch list |
+| git.diff, pr.diff | `file` | `--file` | string | File | must be a file of the diff |
+| git.diff, pr.diff | `stat` | `--stat` | boolean | Only the files | |
+| git.diff, pr.diff | `max_bytes` | `--max-bytes` | integer | At most (bytes) | default 2097152, 1–16777216 |
+| git.log | `all` | `--all` | boolean | All branches | |
+| git.log | `max` | `--max` | integer | Commits | default 300, 1–2000 |
+| git.log | `skip` | `--skip` | integer | Skip | default 0 |
+| pr.list | `state` | `--state` | choice | State | `open` (default) `closed` `merged` `all` |
+| pr.list | `limit` | `--limit` | integer | At most per repo | default 30, 1–200 |
+| pr.view/diff/checks | `number` | `--number` | integer | PR number | required, ≥ 1 |
 | run | `repos` | `--repos` | list | Repos | `separator ","`, `pattern ^[a-z0-9][a-z0-9-]*$` |
 | run | `no_update` | `--no-update` | boolean | Skip pull + install | |
 | run | `install` | `--install` | boolean | Always install | |
@@ -199,6 +227,14 @@ are standard lines and carry none; `log` and `error` are standard lines drawn as
 | `pr` *(new)* | `pr:<repo>#<n>` | card | title, repo, author, from → into, url, state, draft, production; sections: description, files (+/-), checks (state with tone) | the `gh pr view` / files / checks text |
 | `merged` | `merged:<repo>#<n>` | log | win "#12 merged into dev", or warn "still OPEN" | `✓ #12 merged into dev` / `… still …` |
 | `pushed` | `push:<repo>` | log | win "Pushed dev (api)" or error "Push of dev failed (api)" | `✗ api: push failed` |
+| `git_status` | `git_status:<path>` | table | repo (title), branch (subtitle), badges busy / ↑ / ↓; rows file, staged, not staged, badges untracked / conflict; in parts | `== repo (branch)` and one line per file |
+| `branches` | `branches:<path>` | table | branch, ↑, ↓, last commit, author, date; badges current / upstream gone / remote; a Switch action on other branches; in parts | one line per branch |
+| `fetched` | `fetched:<path>` | log | win "Fetched origin (api)" | `✓ api: fetched origin` |
+| `switched` | `switched:<path>` | card | summary "api is on feat", from, to; the stash as a note | `✓ api: switched to feat` |
+| `diff` | `diff:<path>:<id>` | table | file, change (badge), +, −; badges binary / cut; a note when cut; in parts | one line per file |
+| `diff_file` | `diff_file:<path>:<id>:<file>` | card | the file (title), its patch as a `code` field | — (the patch is printed only without `--json`) |
+| `log_page` | `log:<path>:<all\|head>:<skip>` | table | commit, message, author, date; refs as badges; `next` = the next page; in parts | one line per commit |
+| `checks` | `checks:<repo>#<n>` | table | check, workflow, state (tone by bucket), link; in parts | one line per check |
 | `started` | `run:<repo>` | service | name, state `starting` (or `running` when kex won't wait for a URL), command, pid, actions (Flutter: hot reload, hot restart, quit) | — |
 | `output` | `run:<repo>` | service, append | one line, with its stream | — |
 | `ready` | `run:<repo>` | service, append | state `ready`, url, tone ok | — |

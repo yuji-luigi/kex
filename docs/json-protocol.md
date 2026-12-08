@@ -58,7 +58,10 @@ type KexEvent =
   | PullEvent | StatusEvent | PrsEvent | PrEvent | MergedEvent | PushedEvent | AddedEvent
   | TreeEvent | WorkspacesEvent | PlanEvent
   | StartedEvent | OutputEvent | ReadyEvent | StoppingEvent | ExitedEvent
-  | VersionEvent | UpdateAvailableEvent | UpdatedEvent;
+  | VersionEvent | UpdateAvailableEvent | UpdatedEvent
+  | GitStatus | Branches | Fetched | Switched | Diff | DiffFileLine | LogPage | Checks;
+  // the last line: `kex git …` and `kex pr list|view|diff|checks`, typed in
+  // docs/git-design.md
 
 // ── Session ──────────────────────────────────────────────────────────────────
 
@@ -81,7 +84,8 @@ interface Hello {
    *  "repos_only" (`kex browse --repos-only`), "no_git" (`--no-git`, `--git-budget-ms`),
    *  "manifest" (`kex manifest`), "views" (`view` on results), "init_prompts" (`kex init
    *  --json` asks for this repo's project and name), "cli_events" (every line conforms to
-   *  cli-events/1: switch to generic rendering). */
+   *  cli-events/1: switch to generic rendering), "git" (`kex git …`, `kex pr
+   *  list|view|diff|checks`, `kex pull --repos`: docs/git-design.md). */
   features?: string[];
 }
 

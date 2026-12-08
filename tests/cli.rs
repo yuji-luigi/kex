@@ -2427,3 +2427,838 @@ fn browse_returns_promptly_on_a_big_deep_tree() {
     assert_eq!(deep["name"], "deep");
     assert_eq!(deep["repos_below_truncated"], true, "{deep}");
 }
+
+// ── kex git … and kex pr list/view/diff/checks (docs/git-design.md) ─────────────────────
+
+/// `kex <args> --json`: the conforming events and the exit code.
+fn kj(env: &Env, dir: &Path, args: &[&str]) -> (Vec<serde_json::Value>, i32) {
+    let mut a = args.to_vec();
+    a.push("--json");
+    let out = env.kex(dir, &a);
+    (events(&stdout(&out)), out.status.code().unwrap_or(-1))
+}
+
+/// The fatal error of a run.
+fn fatal(ev: &[serde_json::Value]) -> &serde_json::Value {
+    ev.iter()
+        .find(|e| e["type"] == "error" && e.get("id").is_none())
+        .unwrap_or_else(|| panic!("no fatal error in {ev:?}"))
+}
+
+/// Every item of a list event, over all its parts.
+fn all_of(ev: &[serde_json::Value], kind: &str, list: &str) -> Vec<serde_json::Value> {
+    let parts: Vec<&serde_json::Value> = ev.iter().filter(|e| e["type"] == kind).collect();
+    assert!(!parts.is_empty(), "no {kind} in {ev:?}");
+    let n = parts[0]["parts"].as_u64().unwrap() as usize;
+    assert_eq!(parts.len(), n, "{kind}: parts");
+    parts
+        .iter()
+        .flat_map(|p| p[list].as_array().unwrap().clone())
+        .collect()
+}
+
+/// A kex repo `api` with a bare origin: `main` (production) and `dev` pushed, `feat` only on
+/// the origin, kex.json committed.
+fn git_fixture(env: &Env) -> PathBuf {
+    let origin = env.root().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    let api = env.repo("shop/api");
+    git(&api, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&api, &["switch", "-q", "-c", "dev"]);
+    git(&api, &["switch", "-q", "main"]);
+    env.kex_ok(&api, &["init", "--yes", "--repo", "api"]);
+    git(&api, &["add", "-A"]);
+    git(&api, &["commit", "-qm", "kex"]);
+    git(&api, &["push", "-q", "-u", "origin", "main"]);
+    git(&api, &["push", "-q", "-u", "origin", "dev"]);
+    git(&api, &["switch", "-q", "-c", "feat"]);
+    commit(&api, "feat.txt", "feat");
+    git(&api, &["push", "-q", "origin", "feat"]);
+    git(&api, &["switch", "-q", "main"]);
+    git(&api, &["branch", "-q", "-D", "feat"]);
+    api
+}
+
+#[test]
+fn git_status_reports_files_branch_and_state() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    commit(&api, "staged.txt", "one");
+    fs::write(api.join("README.md"), "changed").unwrap();
+    fs::write(api.join("new file.txt"), "new").unwrap();
+    fs::write(api.join("staged.txt"), "two").unwrap();
+    git(&api, &["add", "staged.txt"]);
+
+    let (ev, code) = kj(&env, &api, &["git", "status", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let st = find_event(&ev, "git_status");
+    assert_eq!(st["branch"], "main");
+    assert_eq!(st["upstream"], "origin/main");
+    assert_eq!(st["ahead"], 1);
+    assert_eq!(st["state"], serde_json::Value::Null);
+    let files = all_of(&ev, "git_status", "files");
+    let get = |p: &str| {
+        files
+            .iter()
+            .find(|f| f["path"] == p)
+            .unwrap_or_else(|| panic!("{p}: {files:?}"))
+    };
+    assert_eq!(
+        (
+            get("README.md")["index"].as_str(),
+            get("README.md")["worktree"].as_str()
+        ),
+        (Some("."), Some("M"))
+    );
+    assert_eq!(get("staged.txt")["index"], "M");
+    assert_eq!(get("new file.txt")["kind"], "untracked");
+
+    // Without --repo: every repo. A merge in progress shows as the state.
+    let head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&api)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    fs::write(api.join(".git/MERGE_HEAD"), head).unwrap();
+    let (ev, code) = kj(&env, &api, &["git", "status"]);
+    assert_eq!(code, 0);
+    assert_eq!(find_event(&ev, "git_status")["state"], "merge");
+
+    // An unknown repo is a usage error with an id.
+    let (ev, code) = kj(&env, &api, &["git", "status", "--repo", "nope"]);
+    assert_eq!(code, 2);
+    assert_eq!(fatal(&ev)["msg"], "repo.unknown");
+}
+
+#[test]
+fn git_status_sends_long_lists_in_parts() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    fs::create_dir_all(api.join("many")).unwrap();
+    for i in 0..1200 {
+        fs::write(api.join(format!("many/f{i:04}.txt")), "x").unwrap();
+    }
+    let (ev, code) = kj(&env, &api, &["git", "status", "--repo", "api"]);
+    assert_eq!(code, 0);
+    let parts: Vec<_> = ev.iter().filter(|e| e["type"] == "git_status").collect();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1]["view"]["mode"], "append");
+    assert!(parts.iter().all(|p| p["key"] == parts[0]["key"]));
+    assert_eq!(all_of(&ev, "git_status", "files").len(), 1200);
+}
+
+#[test]
+fn git_branches_lists_local_and_remote_with_switch_actions() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let (ev, code) = kj(&env, &api, &["git", "branches", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let b = find_event(&ev, "branches");
+    assert_eq!(b["current"], "main");
+    let list = all_of(&ev, "branches", "branches");
+    let names: Vec<&str> = list.iter().map(|x| x["name"].as_str().unwrap()).collect();
+    for n in ["dev", "main", "origin/dev", "origin/feat", "origin/main"] {
+        assert!(names.contains(&n), "{n} in {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.ends_with("/HEAD")));
+    let feat = list.iter().find(|x| x["name"] == "origin/feat").unwrap();
+    assert_eq!(feat["remote"], "origin");
+    assert_eq!(feat["commit"]["subject"], "update feat.txt");
+    // A row's action runs `git switch` with a confirm (checked by conform()).
+    let row = b["view"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "refs/remotes/origin/feat")
+        .unwrap();
+    assert_eq!(row["actions"][0]["run"]["command"], "git.switch");
+    assert_eq!(row["actions"][0]["run"]["options"]["branch"], "origin/feat");
+    let main = b["view"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "refs/heads/main")
+        .unwrap();
+    assert!(main.get("actions").is_none());
+}
+
+#[test]
+fn git_switch_refuses_changes_unless_stashed() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    fs::write(api.join("README.md"), "wip").unwrap();
+    fs::write(api.join("scratch.txt"), "untracked").unwrap();
+
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "switch", "--repo", "api", "--branch", "dev"],
+    );
+    assert_eq!(code, 1);
+    let e = fatal(&ev);
+    assert_eq!(e["msg"], "git.dirty");
+    assert_eq!(e["files"], serde_json::json!(["README.md"]));
+    assert_eq!(fs::read_to_string(api.join("README.md")).unwrap(), "wip");
+
+    // A remote-only branch becomes a local branch tracking it; changes go to a stash.
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &[
+            "git",
+            "switch",
+            "--repo",
+            "api",
+            "--branch",
+            "origin/feat",
+            "--stash",
+        ],
+    );
+    assert_eq!(code, 0, "{ev:?}");
+    let s = find_event(&ev, "switched");
+    assert_eq!(
+        (s["from"].as_str(), s["to"].as_str(), s["created"].as_bool()),
+        (Some("main"), Some("feat"), Some(true))
+    );
+    assert_eq!(s["stash"]["ref"], "stash@{0}");
+    assert!(
+        !api.join("scratch.txt").exists(),
+        "untracked files are stashed too"
+    );
+    let (ev, _) = kj(&env, &api, &["git", "status", "--repo", "api"]);
+    let st = find_event(&ev, "git_status");
+    assert_eq!(
+        (
+            st["branch"].as_str(),
+            st["upstream"].as_str(),
+            st["stashes"].as_u64()
+        ),
+        (Some("feat"), Some("origin/feat"), Some(1))
+    );
+
+    // origin/feat again: the local branch exists now.
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "switch", "--repo", "api", "--branch", "origin/feat"],
+    );
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (2, Some("git.local_exists"))
+    );
+    // Back to main: clean, no stash.
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "switch", "--repo", "api", "--branch", "main"],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        find_event(&ev, "switched")["stash"],
+        serde_json::Value::Null
+    );
+    // kex never pops a stash.
+    assert!(!api.join("scratch.txt").exists());
+}
+
+#[test]
+fn git_commands_refuse_values_that_are_not_theirs() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    fs::write(api.join("README.md"), "wip").unwrap();
+    let marker = env.root().join("pwned");
+    let upload = format!("--upload-pack=touch {}", marker.display());
+    for bad in [
+        upload.as_str(),
+        "-x",
+        "../x",
+        "main~1",
+        "HEAD",
+        "refs/heads/main",
+        "main dev",
+    ] {
+        let arg = format!("--branch={bad}");
+        let (ev, code) = kj(&env, &api, &["git", "switch", "--repo", "api", &arg]);
+        assert_eq!(
+            (code, fatal(&ev)["msg"].as_str()),
+            (2, Some("git.unknown_ref")),
+            "{bad}"
+        );
+        let arg = format!("--base={bad}");
+        let (ev, code) = kj(&env, &api, &["git", "diff", "--repo", "api", &arg]);
+        assert_eq!(
+            (code, fatal(&ev)["msg"].as_str()),
+            (2, Some("git.unknown_ref")),
+            "{bad}"
+        );
+    }
+    for bad in [":(top)", "*", "--output=x", "../README.md"] {
+        let arg = format!("--file={bad}");
+        let (ev, code) = kj(&env, &api, &["git", "diff", "--repo", "api", &arg]);
+        assert_eq!(
+            (code, fatal(&ev)["msg"].as_str()),
+            (2, Some("git.unknown_file")),
+            "{bad}"
+        );
+    }
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "log", "--repo", "api", "--checkout", "/"],
+    );
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (2, Some("repo.unknown_checkout"))
+    );
+    // Out of range numbers are usage errors before anything runs.
+    let (_, code) = kj(
+        &env,
+        &api,
+        &["git", "log", "--repo", "api", "--max", "5000"],
+    );
+    assert_eq!(code, 2);
+    assert!(!marker.exists());
+    // A merge in progress blocks a switch.
+    fs::write(
+        api.join(".git/MERGE_HEAD"),
+        "0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &[
+            "git", "switch", "--repo", "api", "--branch", "dev", "--stash",
+        ],
+    );
+    assert_eq!((code, fatal(&ev)["msg"].as_str()), (1, Some("git.busy")));
+}
+
+#[test]
+fn git_diff_in_every_mode() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    git(&api, &["switch", "-q", "-c", "topic"]);
+    commit(&api, "topic.txt", "a\nb\nc\n");
+    git(&api, &["mv", "README.md", "READ ME.md"]);
+    git(&api, &["commit", "-qm", "rename"]);
+    fs::write(api.join("topic.txt"), "a\nB\nc\n").unwrap();
+    fs::write(api.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+    git(&api, &["add", "bin.dat"]);
+
+    // Working tree: one file, its hunk and numbered lines.
+    let (ev, code) = kj(&env, &api, &["git", "diff", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let d = find_event(&ev, "diff");
+    assert_eq!(
+        (d["mode"].as_str(), d["truncated"].as_bool()),
+        (Some("worktree"), Some(false))
+    );
+    let files = all_of(&ev, "diff", "files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (
+            files[0]["path"].as_str(),
+            files[0]["additions"].as_u64(),
+            files[0]["deletions"].as_u64()
+        ),
+        (Some("topic.txt"), Some(1), Some(1))
+    );
+    let f = find_event(&ev, "diff_file");
+    assert_eq!(f["file"], "topic.txt");
+    let lines = f["hunks"][0]["lines"].as_array().unwrap();
+    let kinds: Vec<&str> = lines.iter().map(|l| l["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["context", "del", "add", "context"]);
+    assert_eq!(
+        (lines[1]["old"].as_u64(), lines[1]["text"].as_str()),
+        (Some(2), Some("b"))
+    );
+    assert_eq!(
+        (lines[2]["new"].as_u64(), lines[2]["text"].as_str()),
+        (Some(2), Some("B"))
+    );
+
+    // Staged: the binary file.
+    let (ev, _) = kj(&env, &api, &["git", "diff", "--repo", "api", "--staged"]);
+    let files = all_of(&ev, "diff", "files");
+    assert_eq!(
+        (
+            files[0]["path"].as_str(),
+            files[0]["binary"].as_bool(),
+            files[0]["status"].as_str()
+        ),
+        (Some("bin.dat"), Some(true), Some("A"))
+    );
+
+    // Against a base: the branch's commits since the merge base, with the rename.
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "diff", "--repo", "api", "--base", "origin/main"],
+    );
+    assert_eq!(code, 0, "{ev:?}");
+    let d = find_event(&ev, "diff");
+    assert_eq!(d["base"], "origin/main");
+    assert_eq!(d["merge_base"].as_str().unwrap().len(), 40);
+    let files = all_of(&ev, "diff", "files");
+    let ren = files.iter().find(|f| f["status"] == "R").unwrap();
+    assert_eq!(
+        (ren["path"].as_str(), ren["old_path"].as_str()),
+        (Some("READ ME.md"), Some("README.md"))
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == "topic.txt" && f["status"] == "A")
+    );
+
+    // --stat: no diff_file lines. --file: only that file.
+    let (ev, _) = kj(
+        &env,
+        &api,
+        &["git", "diff", "--repo", "api", "--base", "main", "--stat"],
+    );
+    assert!(!ev.iter().any(|e| e["type"] == "diff_file"));
+    let (ev, _) = kj(
+        &env,
+        &api,
+        &[
+            "git",
+            "diff",
+            "--repo",
+            "api",
+            "--base",
+            "main",
+            "--file",
+            "READ ME.md",
+        ],
+    );
+    let files = all_of(&ev, "diff", "files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(find_event(&ev, "diff_file")["file"], "READ ME.md");
+
+    // A size limit cuts the diff and says so.
+    let big: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+    fs::write(api.join("topic.txt"), big).unwrap();
+    let (ev, code) = kj(
+        &env,
+        &api,
+        &["git", "diff", "--repo", "api", "--max-bytes", "1000"],
+    );
+    assert_eq!(code, 0);
+    let d = find_event(&ev, "diff");
+    assert_eq!(d["truncated"], true);
+    assert_eq!(
+        all_of(&ev, "diff", "files")[0]["additions"],
+        2000,
+        "counts stay complete"
+    );
+    assert_eq!(find_event(&ev, "diff_file")["truncated"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_diff_reads_odd_file_names() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let names = ["tab\there.txt", "new\nline.txt", "quote\"d.txt", "ü.txt"];
+    for name in names {
+        commit(&api, name, "one\n");
+    }
+    for name in names {
+        fs::write(api.join(name), "two\n").unwrap();
+    }
+    let (ev, code) = kj(&env, &api, &["git", "diff", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let mut got: Vec<String> = ev
+        .iter()
+        .filter(|e| e["type"] == "diff_file")
+        .map(|e| e["file"].as_str().unwrap().to_string())
+        .collect();
+    got.sort();
+    let mut want = vec!["tab\there.txt", "new\nline.txt", "quote\"d.txt", "ü.txt"];
+    want.sort();
+    assert_eq!(got, want);
+    let (ev, _) = kj(&env, &api, &["git", "status", "--repo", "api"]);
+    let files = all_of(&ev, "git_status", "files");
+    assert!(files.iter().any(|f| f["path"] == "new\nline.txt"));
+}
+
+#[test]
+fn git_log_pages_through_commits_with_parents_and_refs() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    git(&api, &["switch", "-q", "-c", "side"]);
+    commit(&api, "side.txt", "side");
+    git(&api, &["switch", "-q", "main"]);
+    commit(&api, "main.txt", "main");
+    git(
+        &api,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    git(&api, &["tag", "v1"]);
+
+    let (ev, code) = kj(&env, &api, &["git", "log", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let page = find_event(&ev, "log_page");
+    let commits = all_of(&ev, "log_page", "commits");
+    assert_eq!(commits[0]["subject"], "merge side");
+    assert_eq!(commits[0]["parents"].as_array().unwrap().len(), 2);
+    assert_eq!(commits[0]["sha"], page["head"]);
+    let refs: Vec<(&str, &str)> = commits[0]["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["kind"].as_str().unwrap()))
+        .collect();
+    assert!(
+        refs.contains(&("HEAD", "head"))
+            && refs.contains(&("main", "local"))
+            && refs.contains(&("v1", "tag")),
+        "{refs:?}"
+    );
+    assert_eq!(page["next_skip"], serde_json::Value::Null);
+    let total = commits.len() as u64;
+
+    // Pages: --max 2, then follow next_skip (the view's `next` runs the same command).
+    let (ev, _) = kj(&env, &api, &["git", "log", "--repo", "api", "--max", "2"]);
+    let page = find_event(&ev, "log_page");
+    assert_eq!(all_of(&ev, "log_page", "commits").len(), 2);
+    assert_eq!(page["next_skip"], 2);
+    assert_eq!(page["view"]["next"]["run"]["options"]["skip"], 2);
+    let (ev, _) = kj(
+        &env,
+        &api,
+        &["git", "log", "--repo", "api", "--max", "2", "--skip", "2"],
+    );
+    assert_eq!(
+        all_of(&ev, "log_page", "commits").len() as u64,
+        (total - 2).min(2)
+    );
+
+    // --all also has the branch only on the origin.
+    let (ev, _) = kj(&env, &api, &["git", "log", "--repo", "api", "--all"]);
+    let commits = all_of(&ev, "log_page", "commits");
+    assert!(commits.iter().any(|c| {
+        c["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "origin/feat")
+    }));
+}
+
+#[test]
+fn git_log_of_an_empty_repo_is_empty() {
+    let env = Env::new();
+    let d = env.root().join("shop/empty");
+    fs::create_dir_all(&d).unwrap();
+    git(&d, &["init", "-q", "-b", "main"]);
+    env.kex_ok(&d, &["init", "--yes", "--repo", "empty"]);
+    let (ev, code) = kj(&env, &d, &["git", "log", "--repo", "empty"]);
+    assert_eq!(code, 0, "{ev:?}");
+    assert!(all_of(&ev, "log_page", "commits").is_empty());
+}
+
+#[test]
+fn git_fetch_and_pull_one_repo() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let mate = env.root().join("mate");
+    let origin = env.root().join("origin.git");
+    git(
+        env.root(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            mate.to_str().unwrap(),
+        ],
+    );
+    commit(&mate, "mate.txt", "mate");
+    git(
+        &mate,
+        &["push", "-q", "origin", "main", "HEAD:refs/heads/new"],
+    );
+
+    let (ev, code) = kj(&env, &api, &["git", "fetch", "--repo", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    assert_eq!(find_event(&ev, "fetched")["remote"], "origin");
+    let (ev, _) = kj(&env, &api, &["git", "branches", "--repo", "api"]);
+    let list = all_of(&ev, "branches", "branches");
+    assert!(list.iter().any(|b| b["name"] == "origin/new"));
+    assert_eq!(
+        list.iter().find(|b| b["name"] == "main").unwrap()["behind"],
+        1
+    );
+
+    let (ev, code) = kj(&env, &api, &["pull", "--repos", "api"]);
+    assert_eq!(code, 0, "{ev:?}");
+    assert!(api.join("mate.txt").exists());
+    let (ev, code) = kj(&env, &api, &["pull", "--repos", "nope"]);
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (2, Some("repo.unknown"))
+    );
+}
+
+#[test]
+fn push_to_a_protected_branch_asks_a_typed_prompt_in_json_mode() {
+    let env = Env::new();
+    let api = git_fixture(&env);
+    let c = read_config(&api);
+    let prod: Vec<&serde_json::Value> = c["prime_branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["stage"] == "production")
+        .collect();
+    assert_eq!(prod[0]["branch"], "main", "{c}");
+    commit(&api, "one.txt", "1");
+    let origin = env.root().join("origin.git");
+    let origin_main = || {
+        String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "main"])
+                .current_dir(&origin)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    let before = origin_main();
+
+    // A wrong answer: not pushed. --yes doesn't skip the typed confirmation.
+    let (ev, code) = kex_stdin(
+        &env,
+        &api,
+        &["push", "--repos", "api", "--yes", "--json"],
+        "{\"answer\":\"nope\"}\n",
+    );
+    assert_eq!(code, Some(0), "{ev:?}");
+    let p = find_event(&ev, "prompt");
+    assert_eq!(
+        (
+            p["kind"].as_str(),
+            p["msg"].as_str(),
+            p["expect"].as_str(),
+            p["tone"].as_str()
+        ),
+        (
+            Some("text"),
+            Some("push.typed"),
+            Some("main"),
+            Some("danger")
+        )
+    );
+    assert!(!ev.iter().any(|e| e["type"] == "pushed"));
+    assert_eq!(origin_main(), before);
+
+    // The branch name, answered to the prompt's id: pushed.
+    let id = p["id"].as_str().unwrap();
+    let answer = format!("{{\"id\":\"{id}\",\"answer\":\"main\"}}\n");
+    let (ev, code) = kex_stdin(
+        &env,
+        &api,
+        &["push", "--repos", "api", "--yes", "--json"],
+        &answer,
+    );
+    assert_eq!(code, Some(0), "{ev:?}");
+    assert_eq!(find_event(&ev, "pushed")["ok"], true);
+    assert_ne!(origin_main(), before);
+
+    // Closing stdin at the prompt cancels.
+    commit(&api, "two.txt", "2");
+    let (ev, code) = kex_stdin(
+        &env,
+        &api,
+        &["push", "--repos", "api", "--yes", "--json"],
+        "",
+    );
+    assert_eq!(code, Some(130), "{ev:?}");
+}
+
+/// A fake `gh` on PATH: logs its argv (one argument a line, then `--`) and answers from
+/// canned files in `dir`.
+#[cfg(unix)]
+fn fake_gh(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+D='{d}'
+for a in "$@"; do printf '%s\n' "$a" >> "$D/argv.log"; done
+echo -- >> "$D/argv.log"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr list") cat "$D/list.json" ;;
+  "pr view")
+    if [ "$3" = 99 ]; then echo "GraphQL: Could not resolve to a PullRequest with the number of 99." >&2; exit 1; fi
+    if [ "$5" = files ]; then cat "$D/files.json"; else cat "$D/view.json"; fi ;;
+  "pr diff") cat "$D/diff.patch" ;;
+  "pr checks") cat "$D/checks.json"; exit 8 ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#,
+        d = dir.display()
+    );
+    let gh = bin.join("gh");
+    fs::write(&gh, script).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        dir.join("list.json"),
+        r#"[{"number":7,"title":"Login","headRefName":"feat","baseRefName":"main","author":{"login":"jane"},"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","isDraft":false,"state":"OPEN","url":"https://github.com/acme/api/pull/7","reviewDecision":"REVIEW_REQUIRED","additions":3,"deletions":1,"statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"},{"name":"lint","status":"IN_PROGRESS"}]}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("view.json"),
+        r#"{"number":7,"title":"Login","body":"Adds login.","author":{"login":"jane"},"baseRefName":"main","headRefName":"feat","url":"https://github.com/acme/api/pull/7","state":"OPEN","isDraft":false,"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-02T10:00:00Z","files":[{"path":"login.rs","additions":3,"deletions":1}],"statusCheckRollup":[],"reviewDecision":"APPROVED","mergeable":"MERGEABLE","additions":3,"deletions":1}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("files.json"),
+        r#"{"files":[{"path":"login.rs","additions":3,"deletions":1}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("diff.patch"),
+        "diff --git a/login.rs b/login.rs\nindex 1..2 100644\n--- a/login.rs\n+++ b/login.rs\n@@ -1,2 +1,4 @@\n-old\n+new\n+two\n+three\n keep\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("checks.json"),
+        r#"[{"name":"ci","state":"FAILURE","bucket":"fail","link":"https://github.com/acme/api/actions/runs/1","workflow":"CI","startedAt":"2026-12-01T10:00:00Z","completedAt":"2026-12-01T10:05:00Z","description":""},{"name":"lint","state":"IN_PROGRESS","bucket":"pending","link":"","workflow":"CI","startedAt":null,"completedAt":null,"description":""}]"#,
+    )
+    .unwrap();
+    bin
+}
+
+#[cfg(unix)]
+#[test]
+fn pr_commands_run_fixed_gh_calls_and_send_json() {
+    let env = Env::new();
+    let api = repo_with_remote(&env, "shop/api");
+    git(
+        &api,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/api.git",
+        ],
+    );
+    env.kex_ok(&api, &["init", "--yes", "--repo", "api"]);
+    let fake = env.root().join("fakegh");
+    let bin = fake_gh(&fake);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| -> (Vec<serde_json::Value>, i32) {
+        let _ = fs::remove_file(fake.join("argv.log"));
+        let mut a = args.to_vec();
+        a.push("--json");
+        let out = env.cmd(&api, &a).env("PATH", &path).output().unwrap();
+        (events(&stdout(&out)), out.status.code().unwrap_or(-1))
+    };
+    let calls = || -> Vec<Vec<String>> {
+        let log = fs::read_to_string(fake.join("argv.log")).unwrap_or_default();
+        log.split("--\n")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.lines().map(str::to_string).collect())
+            .filter(|c: &Vec<String>| c[..2] != ["auth".to_string(), "status".to_string()])
+            .collect()
+    };
+
+    let (ev, code) = run(&["pr", "list", "--state", "all", "--limit", "5"]);
+    assert_eq!(code, 0, "{ev:?}");
+    assert_eq!(
+        calls(),
+        [vec![
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "5",
+            "--json",
+            "number,title,headRefName,baseRefName,author,createdAt,updatedAt,isDraft,state,url,reviewDecision,additions,deletions,statusCheckRollup"
+        ]]
+    );
+    let items = all_of(&ev, "prs", "items");
+    assert_eq!(
+        (items[0]["number"].as_u64(), items[0]["head"].as_str()),
+        (Some(7), Some("feat"))
+    );
+    assert_eq!(
+        items[0]["checks"],
+        serde_json::json!({"total": 2, "pass": 0, "fail": 1, "pending": 1, "skipped": 0})
+    );
+
+    let (ev, code) = run(&["pr", "view", "--repo", "api", "--number", "7"]);
+    assert_eq!(code, 0, "{ev:?}");
+    let pr = find_event(&ev, "pr");
+    assert_eq!(
+        (pr["body"].as_str(), pr["mergeable"].as_str()),
+        (Some("Adds login."), Some("MERGEABLE"))
+    );
+    assert_eq!(calls()[0][..4], ["pr", "view", "7", "--json"]);
+
+    let (ev, code) = run(&["pr", "diff", "--repo", "api", "--number", "7"]);
+    assert_eq!(code, 0, "{ev:?}");
+    assert_eq!(calls()[1], ["pr", "diff", "7", "--color=never"]);
+    let d = find_event(&ev, "diff");
+    assert_eq!(
+        (d["mode"].as_str(), d["pr"].as_u64()),
+        (Some("pr"), Some(7))
+    );
+    let f = find_event(&ev, "diff_file");
+    assert_eq!(f["hunks"][0]["lines"].as_array().unwrap().len(), 5);
+
+    let (ev, code) = run(&["pr", "checks", "--repo", "api", "--number", "7"]);
+    assert_eq!(
+        code, 0,
+        "gh exits 8 while checks run; the JSON is the answer: {ev:?}"
+    );
+    let checks = all_of(&ev, "checks", "checks");
+    assert_eq!(checks[0]["bucket"], "fail");
+    assert_eq!(
+        calls()[0],
+        [
+            "pr",
+            "checks",
+            "7",
+            "--json",
+            "name,state,bucket,link,workflow,startedAt,completedAt,description"
+        ]
+    );
+
+    let (ev, code) = run(&["pr", "view", "--repo", "api", "--number", "99"]);
+    assert_eq!(
+        (code, fatal(&ev)["msg"].as_str()),
+        (1, Some("pr.not_found"))
+    );
+    // Not a number: refused before gh runs.
+    let (_, code) = run(&["pr", "view", "--repo", "api", "--number=--web"]);
+    assert_eq!(code, 2);
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn pr_commands_without_gh_exit_3() {
+    let env = Env::new();
+    let api = repo_with_remote(&env, "shop/api");
+    env.kex_ok(&api, &["init", "--yes", "--repo", "api"]);
+    let out = env
+        .cmd(&api, &["pr", "list", "--json"])
+        .env("PATH", env.root().join("nothing"))
+        .output()
+        .unwrap();
+    let ev = events(&stdout(&out));
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(fatal(&ev)["msg"], "gh.missing");
+}
